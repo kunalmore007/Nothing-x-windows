@@ -18,6 +18,10 @@ interface OverviewPanelProps {
   state: DeviceRuntimeState;
   graphicsMode: GraphicsMode;
   accentTone: AccentTone;
+  detectedName?: string;
+  liveFirmware?: string;
+  batteryLive: boolean;
+  controlsLocked: boolean;
   onSetAncMode: (mode: AncMode) => void;
   onSetAncIntensity: (intensity: AncIntensity) => void;
   onToggleLowLatency: (val: boolean) => void;
@@ -31,7 +35,8 @@ const BatteryRow: React.FC<{
   label: string;
   level: number;
   charging?: boolean;
-}> = ({ label, level, charging }) => {
+  available: boolean;
+}> = ({ label, level, charging, available }) => {
   const barColor =
     level <= 20 ? 'bg-[#D71921]' : level <= 45 ? 'bg-amber-400' : 'bg-zinc-100';
 
@@ -40,14 +45,20 @@ const BatteryRow: React.FC<{
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-xs font-medium text-zinc-400">{label}</span>
         <div className="flex items-center gap-1.5 font-mono-tabular text-sm font-medium text-zinc-100">
-          {charging && <Zap className="h-3.5 w-3.5 text-amber-400" aria-label="Charging" />}
-          <span>{level}%</span>
+          {available && charging && (
+            <Zap className="h-3.5 w-3.5 text-amber-400" aria-label="Charging" />
+          )}
+          <span>{available ? `${level}%` : '--'}</span>
         </div>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
         <div
-          className={`h-full rounded-full transition-transform duration-200 origin-left ${barColor}`}
-          style={{ transform: `scaleX(${Math.max(0, Math.min(100, level)) / 100})` }}
+          className={`h-full rounded-full transition-transform duration-200 origin-left ${
+            available ? barColor : 'bg-zinc-600'
+          }`}
+          style={{
+            transform: `scaleX(${available ? Math.max(0, Math.min(100, level)) / 100 : 0})`,
+          }}
         />
       </div>
     </div>
@@ -59,6 +70,10 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
   state,
   graphicsMode,
   accentTone,
+  detectedName,
+  liveFirmware,
+  batteryLive,
+  controlsLocked,
   onSetAncMode,
   onSetAncIntensity,
   onToggleLowLatency,
@@ -100,7 +115,7 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
         <div className="flex-1 space-y-6 min-w-0">
           <div className="space-y-1.5">
             <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
-              {device.name}
+              {detectedName || device.name}
             </h1>
             <p className="text-xs text-zinc-400">
               <span>{device.series} Audio</span>
@@ -111,7 +126,9 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
               <span aria-hidden="true" className="mx-2 text-zinc-600">
                 ·
               </span>
-              <span className="font-mono-tabular">Firmware {device.firmware}</span>
+              <span className="font-mono-tabular">
+                Firmware {liveFirmware || device.firmware}
+              </span>
               <span aria-hidden="true" className="mx-2 text-zinc-600">
                 ·
               </span>
@@ -130,11 +147,12 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
                   label="Headphones"
                   level={state.battery.left}
                   charging={state.battery.leftCharging}
+                  available={batteryLive}
                 />
                 <div className="flex flex-col justify-between">
                   <span className="text-xs font-medium text-zinc-400">Estimated Playback</span>
                   <span className="font-mono-tabular text-sm font-medium text-zinc-100">
-                    {Math.round(state.battery.left * 0.42)} hrs remaining
+                    {batteryLive ? `${Math.round(state.battery.left * 0.42)} hrs remaining` : '--'}
                   </span>
                 </div>
               </>
@@ -144,16 +162,19 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
                   label="Left Bud"
                   level={state.battery.left}
                   charging={state.battery.leftCharging}
+                  available={batteryLive}
                 />
                 <BatteryRow
                   label="Right Bud"
                   level={state.battery.right}
                   charging={state.battery.rightCharging}
+                  available={batteryLive}
                 />
                 <BatteryRow
                   label="Charging Case"
                   level={state.battery.case}
                   charging={state.battery.caseCharging}
+                  available={batteryLive}
                 />
               </>
             )}
@@ -165,16 +186,24 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
       <div className="border-t border-white/[0.07]" />
 
       {/* Quick Noise Control Deck */}
-      <section className="space-y-4">
+      <section
+        className={`space-y-4 transition-opacity ${
+          controlsLocked ? 'opacity-45 pointer-events-none select-none' : ''
+        }`}
+        aria-disabled={controlsLocked}
+      >
         <div className="flex items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-white">Noise Control</h2>
             <p className="text-xs text-zinc-400">
-              Switch acoustic isolation modes instantaneously.
+              {controlsLocked
+                ? 'Link RFCOMM controls above to switch acoustic isolation modes.'
+                : 'Switch acoustic isolation modes instantaneously.'}
             </p>
           </div>
           <button
             type="button"
+            disabled={controlsLocked}
             onClick={() => onNavigate('noise')}
             className="text-xs font-medium text-zinc-400 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -189,6 +218,7 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
               <button
                 key={item.id}
                 type="button"
+                disabled={controlsLocked}
                 onClick={() => onSetAncMode(item.id)}
                 className={`flex min-h-[46px] items-center justify-center gap-2.5 rounded-xl border px-4 py-3 text-sm font-medium transition-colors duration-150 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D71921] ${
                   active
@@ -215,6 +245,7 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
                   <button
                     key={level.id}
                     type="button"
+                    disabled={controlsLocked}
                     onClick={() => onSetAncIntensity(level.id)}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       selected
@@ -234,7 +265,12 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
       <div className="border-t border-white/[0.07]" />
 
       {/* Sound Profile & Essential Toggles */}
-      <section className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+      <section
+        className={`grid grid-cols-1 gap-8 lg:grid-cols-2 transition-opacity ${
+          controlsLocked ? 'opacity-45 pointer-events-none select-none' : ''
+        }`}
+        aria-disabled={controlsLocked}
+      >
         {/* Equalizer Snapshot */}
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-4">

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Bluetooth, ChevronUp, Volume2, Wifi } from 'lucide-react';
 import type {
+  ConnectionStatus,
   DeviceRuntimeState,
   GraphicsMode,
   NothingDeviceSpec,
@@ -9,17 +10,18 @@ import type {
 interface WindowsTaskbarProps {
   windowOpen: boolean;
   trayOpen: boolean;
-  device: NothingDeviceSpec;
-  state: DeviceRuntimeState;
+  device: NothingDeviceSpec | null;
+  state: DeviceRuntimeState | null;
+  connection: ConnectionStatus;
   graphicsMode: GraphicsMode;
   onToggleWindow: () => void;
   onToggleTray: () => void;
 }
 
-/**
- * Custom crisp minimal Nothing X tray icon (geometric concentric acoustic glyph)
- */
-const NothingTrayGlyph: React.FC<{ active: boolean }> = ({ active }) => (
+const NothingTrayGlyph: React.FC<{ active: boolean; connected: boolean }> = ({
+  active,
+  connected,
+}) => (
   <svg
     width="18"
     height="18"
@@ -32,14 +34,19 @@ const NothingTrayGlyph: React.FC<{ active: boolean }> = ({ active }) => (
       cx="12"
       cy="12"
       r="8.5"
-      stroke={active ? '#FFFFFF' : '#D4D4D8'}
+      stroke={active ? '#FFFFFF' : connected ? '#D4D4D8' : '#71717A'}
       strokeWidth="1.75"
     />
-    <circle cx="9.2" cy="12" r="2.2" fill={active ? '#FFFFFF' : '#D4D4D8'} />
-    <circle cx="15.2" cy="9.2" r="1.75" fill="#D71921" />
+    <circle
+      cx="9.2"
+      cy="12"
+      r="2.2"
+      fill={active ? '#FFFFFF' : connected ? '#D4D4D8' : '#71717A'}
+    />
+    <circle cx="15.2" cy="9.2" r="1.75" fill={connected ? '#D71921' : '#52525B'} />
     <path
       d="M14.2 14.8C15.5 14.8 16.5 13.8 16.5 12.5"
-      stroke={active ? '#FFFFFF' : '#A1A1AA'}
+      stroke={active ? '#FFFFFF' : '#71717A'}
       strokeWidth="1.6"
       strokeLinecap="round"
     />
@@ -51,6 +58,7 @@ export const WindowsTaskbar: React.FC<WindowsTaskbarProps> = ({
   trayOpen,
   device,
   state,
+  connection,
   graphicsMode,
   onToggleWindow,
   onToggleTray,
@@ -66,9 +74,24 @@ export const WindowsTaskbar: React.FC<WindowsTaskbarProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  const trayTooltip = device.capabilities.isOverEar
-    ? `${device.name} · ${state.battery.left}%`
-    : `${device.name} · L ${state.battery.left}% · R ${state.battery.right}% · Case ${state.battery.case}%`;
+  const isConnected = connection.mode !== 'disconnected' && device !== null && state !== null;
+  const batteryLive = Boolean(connection.batteryLive || connection.mode === 'demo');
+
+  const trayTooltip = !isConnected
+    ? 'Nothing X · Not Connected'
+    : !batteryLive
+    ? `${connection.detectedName || device.name} · Connected`
+    : device.capabilities.isOverEar
+    ? `${connection.detectedName || device.name} · ${state.battery.left}%`
+    : `${connection.detectedName || device.name} · L ${state.battery.left}% · R ${state.battery.right}% · Case ${state.battery.case}%`;
+
+  const trayShortLabel = !isConnected
+    ? 'Not Connected'
+    : batteryLive
+    ? device.capabilities.isOverEar
+      ? `${state.battery.left}%`
+      : `${Math.min(state.battery.left, state.battery.right)}%`
+    : 'Connected';
 
   const barBg =
     graphicsMode === 'acrylic'
@@ -80,7 +103,6 @@ export const WindowsTaskbar: React.FC<WindowsTaskbarProps> = ({
       aria-label="Windows Taskbar and System Tray"
       className={`fixed inset-x-0 bottom-0 z-40 flex h-12 items-center justify-between px-4 ${barBg}`}
     >
-      {/* Left spacer for balanced Windows 11 centered dock */}
       <div className="hidden w-40 sm:flex items-center text-xs text-zinc-500">
         <span className="truncate">Windows Tray</span>
       </div>
@@ -97,7 +119,7 @@ export const WindowsTaskbar: React.FC<WindowsTaskbarProps> = ({
               : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
           }`}
         >
-          <NothingTrayGlyph active={windowOpen} />
+          <NothingTrayGlyph active={windowOpen} connected={isConnected} />
           <span>Nothing X</span>
           <span
             aria-hidden="true"
@@ -127,11 +149,9 @@ export const WindowsTaskbar: React.FC<WindowsTaskbarProps> = ({
               trayOpen ? 'rotate-180 text-white' : ''
             }`}
           />
-          <NothingTrayGlyph active={trayOpen} />
+          <NothingTrayGlyph active={trayOpen} connected={isConnected} />
           <span className="hidden md:inline font-mono-tabular text-[11px] text-zinc-300">
-            {device.capabilities.isOverEar
-              ? `${state.battery.left}%`
-              : `${Math.min(state.battery.left, state.battery.right)}%`}
+            {trayShortLabel}
           </span>
         </button>
 

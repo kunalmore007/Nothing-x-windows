@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bluetooth,
   Fingerprint,
@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { DeviceSystemPanel } from './components/DeviceSystemPanel';
+import { DisconnectedView } from './components/DisconnectedView';
 import { EqualizerPanel } from './components/EqualizerPanel';
 import { GesturesPanel } from './components/GesturesPanel';
 import { NoiseControlPanel } from './components/NoiseControlPanel';
@@ -22,6 +23,7 @@ import { WindowsTaskbar } from './components/WindowsTaskbar';
 import { createInitialDeviceState, NOTHING_DEVICES } from './data/devices';
 import { audioFeedback } from './services/audioFeedback';
 import { nothingBridge } from './services/nothingProtocol';
+import { detectConnectedNothingDevice } from './services/windowsBluetooth';
 import type {
   AncIntensity,
   AncMode,
@@ -38,7 +40,6 @@ import type {
 } from './types/nothing';
 
 const STORAGE_KEYS = {
-  deviceId: 'nothingx_win_device_id_v1',
   deviceStates: 'nothingx_win_device_states_v1',
   preferences: 'nothingx_win_preferences_v1',
 };
@@ -83,7 +84,7 @@ function loadInitialStates(): Record<string, DeviceRuntimeState> {
       }
     }
   } catch {
-    // Ignore corrupted storage and fall back cleanly
+    // Ignore corrupted storage
   }
   return defaults;
 }
@@ -99,16 +100,8 @@ function loadPreferences(): AppPreferences {
 }
 
 export default function App() {
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEYS.deviceId);
-      if (saved && NOTHING_DEVICES.some((d) => d.id === saved)) return saved;
-    } catch {
-      // ignore
-    }
-    return NOTHING_DEVICES[0].id;
-  });
-
+  // Start with no active device selected until real Windows Bluetooth or RFCOMM connects
+  const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
   const [deviceStates, setDeviceStates] =
     useState<Record<string, DeviceRuntimeState>>(loadInitialStates);
   const [preferences, setPreferences] = useState<AppPreferences>(loadPreferences);
@@ -118,27 +111,28 @@ export default function App() {
   const [trayOpen, setTrayOpen] = useState(false);
   const [ringingSide, setRingingSide] = useState<'left' | 'right' | 'both' | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>({
-    transport: 'preview',
-    connected: false,
+    mode: 'disconnected',
     connecting: false,
+    scanning: false,
   });
 
-  const activeDevice = useMemo(
-    () => NOTHING_DEVICES.find((d) => d.id === selectedDeviceId) ?? NOTHING_DEVICES[0],
-    [selectedDeviceId]
-  );
+  const connectionModeRef = useRef(connection.mode);
+  connectionModeRef.current = connection.mode;
 
-  const activeState = deviceStates[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+  const activeDevice = useMemo(() => {
+    if (!activeDeviceId) return null;
+    return NOTHING_DEVICES.find((d) => d.id === activeDeviceId) ?? null;
+  }, [activeDeviceId]);
 
-  // Persist user preferences & device configurations locally
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.deviceId, selectedDeviceId);
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [selectedDeviceId]);
+  const activeState = useMemo(() => {
+    if (!activeDevice) return null;
+    return deviceStates[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+  }, [activeDevice, deviceStates]);
 
+  const controlsLocked = connection.mode !== 'rfcomm' && connection.mode !== 'demo';
+  const batteryLive = Boolean(connection.batteryLive || connection.mode === 'demo');
+
+  // Persist user preferences & per-device settings
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.deviceStates, JSON.stringify(deviceStates));
@@ -155,6 +149,145 @@ export default function App() {
     }
   }, [preferences]);
 
+  // Automatic Windows Bluetooth detection (native Win32 in desktop app + MediaDevices fallback)
+  const scanWindowsBluetooth = useCallback(async (manual = false) => {
+    if (connectionModeRef.current === 'demo') return;
+    if (manual) {
+      setConnection((prev) => ({ ...prev, scanning: true, lastError: undefined }));
+    }
+
+    const detected = await detectConnectedNothingDevice();
+
+    if (detected) {
+      setActiveDeviceId(detected.spec.id);
+      setConnection((prev) => {
+        if (prev.mode === 'demo') return prev;
+        if (prev.mode === 'rfcomm') {
+          return {
+            ...prev,
+            scanning: false,
+            detectedName: detected.name,
+            detectedAddress: detected.address,
+          };
+        }
+        return {
+          ...prev,
+          mode: 'bluetooth_audio',
+          scanning: false,
+          detectedName: detected.name,
+          detectedAddress: detected.address,
+          lastError: undefined,
+        };
+      });
+    } else {
+      setConnection((prev) => {
+        if (prev.mode === 'demo') return prev;
+        if (prev.mode === 'rfcomm' && nothingBridge.isConnected) {
+          return { ...prev, scanning: false };
+        }
+        setActiveDeviceId(null);
+        return {
+          mode: 'disconnected',
+          connecting: false,
+          scanning: false,
+          lastError: manual
+            ? 'No connected Nothing or CMF Bluetooth audio device was found on Windows. Connect your earbuds in Windows Bluetooth settings first.'
+            : prev.lastError,
+        };
+      });
+    }
+  }, []);
+
+  // Poll cleanly every 3 seconds when visible + listen for Windows audio devicechange
+  useEffect(() => {
+    void scanWindowsBluetooth(false);
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void scanWindowsBluetooth(false);
+      }
+    }, 3000);
+
+    const onDeviceChange = () => {
+      void scanWindowsBluetooth(false);
+    };
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+    return () => {
+      window.clearInterval(interval);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+    };
+  }, [scanWindowsBluetooth]);
+
+  // Wire bidirectional RFCOMM callbacks for live model auto-detection, battery, ANC, and disconnect
+  useEffect(() => {
+    nothingBridge.setCallbacks({
+      onModelDetected: (spec, firmware) => {
+        setActiveDeviceId(spec.id);
+        setConnection((prev) => ({
+          ...prev,
+          mode: 'rfcomm',
+          detectedName: prev.detectedName || spec.name,
+          liveFirmware: firmware,
+          lastSyncedAt: Date.now(),
+        }));
+      },
+      onBatteryUpdate: (batteryPatch) => {
+        setConnection((prev) => ({
+          ...prev,
+          batteryLive: true,
+          lastSyncedAt: Date.now(),
+        }));
+        setActiveDeviceId((currentId) => {
+          if (!currentId) return currentId;
+          setDeviceStates((prevStates) => {
+            const spec = NOTHING_DEVICES.find((d) => d.id === currentId);
+            if (!spec) return prevStates;
+            const current = prevStates[currentId] ?? createInitialDeviceState(spec);
+            return {
+              ...prevStates,
+              [currentId]: {
+                ...current,
+                battery: { ...current.battery, ...batteryPatch },
+              },
+            };
+          });
+          return currentId;
+        });
+      },
+      onAncUpdate: (mode, intensity) => {
+        setActiveDeviceId((currentId) => {
+          if (!currentId) return currentId;
+          setDeviceStates((prevStates) => {
+            const spec = NOTHING_DEVICES.find((d) => d.id === currentId);
+            if (!spec) return prevStates;
+            const current = prevStates[currentId] ?? createInitialDeviceState(spec);
+            return {
+              ...prevStates,
+              [currentId]: {
+                ...current,
+                ancMode: mode,
+                ancIntensity: intensity ?? current.ancIntensity,
+              },
+            };
+          });
+          return currentId;
+        });
+      },
+      onDisconnect: () => {
+        audioFeedback.stopLocatorChirp();
+        setRingingSide(null);
+        setConnection({
+          mode: 'disconnected',
+          connecting: false,
+          scanning: false,
+        });
+        setActiveDeviceId(null);
+        void scanWindowsBluetooth(false);
+      },
+    });
+  }, [scanWindowsBluetooth]);
+
   // Global keyboard shortcut: Alt+N toggles Tray Quick Controls, Escape closes flyout
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -169,7 +302,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [trayOpen]);
 
-  // Cleanup audio chirp on unmount
   useEffect(() => {
     return () => {
       audioFeedback.stopLocatorChirp();
@@ -178,6 +310,7 @@ export default function App() {
 
   const updateActiveDeviceState = useCallback(
     (updater: (prev: DeviceRuntimeState) => DeviceRuntimeState) => {
+      if (!activeDevice || controlsLocked) return;
       setDeviceStates((prev) => {
         const current = prev[activeDevice.id] ?? createInitialDeviceState(activeDevice);
         return {
@@ -186,10 +319,9 @@ export default function App() {
         };
       });
     },
-    [activeDevice]
+    [activeDevice, controlsLocked]
   );
 
-  // Handlers wired to both local UI state and real Web Serial Bluetooth RFCOMM bridge
   const handleSetAncMode = useCallback(
     (mode: AncMode) => {
       updateActiveDeviceState((prev) => {
@@ -302,50 +434,96 @@ export default function App() {
     [updateActiveDeviceState]
   );
 
-  const handleRingBuds = useCallback((side: 'left' | 'right' | 'both' | null) => {
-    setRingingSide(side);
-    if (side === null) {
-      audioFeedback.stopLocatorChirp();
-      if (nothingBridge.isConnected) void nothingBridge.setRingBuds('stop');
-    } else {
-      audioFeedback.startLocatorChirp(side);
-      if (nothingBridge.isConnected) void nothingBridge.setRingBuds(side);
-    }
-  }, []);
+  const handleRingBuds = useCallback(
+    (side: 'left' | 'right' | 'both' | null) => {
+      if (controlsLocked && side !== null) return;
+      setRingingSide(side);
+      if (side === null) {
+        audioFeedback.stopLocatorChirp();
+        if (nothingBridge.isConnected) void nothingBridge.setRingBuds('stop');
+      } else {
+        audioFeedback.startLocatorChirp(side);
+        if (nothingBridge.isConnected) void nothingBridge.setRingBuds(side);
+      }
+    },
+    [controlsLocked]
+  );
 
   const handleConnectBluetooth = useCallback(async () => {
     setConnection((prev) => ({ ...prev, connecting: true, lastError: undefined }));
     try {
+      // Check Windows Bluetooth first so we already know exact connected device model (e.g. CMF Buds Pro 2)
+      const detected = await detectConnectedNothingDevice();
       const info = await nothingBridge.connect();
-      setConnection({
-        transport: 'rfcomm',
-        connected: true,
+
+      if (detected) {
+        setActiveDeviceId(detected.spec.id);
+      } else {
+        setActiveDeviceId((prev) => prev ?? NOTHING_DEVICES[0].id);
+      }
+
+      setConnection((prev) => ({
+        ...prev,
+        mode: 'rfcomm',
         connecting: false,
+        scanning: false,
+        detectedName: detected?.name ?? prev.detectedName,
+        detectedAddress: detected?.address ?? prev.detectedAddress,
         portLabel: info.label,
+        lastError: undefined,
         lastSyncedAt: Date.now(),
-      });
+      }));
     } catch (err) {
       const message =
         err instanceof Error
           ? err.message
-          : 'Bluetooth pairing was canceled or unavailable.';
-      setConnection({
-        transport: 'preview',
-        connected: false,
+          : 'Bluetooth RFCOMM pairing was canceled or unavailable.';
+      setConnection((prev) => ({
+        ...prev,
         connecting: false,
         lastError: message,
-      });
+      }));
     }
   }, []);
 
   const handleDisconnectBluetooth = useCallback(async () => {
+    audioFeedback.stopLocatorChirp();
+    setRingingSide(null);
     await nothingBridge.disconnect();
     setConnection({
-      transport: 'preview',
-      connected: false,
+      mode: 'disconnected',
       connecting: false,
+      scanning: false,
     });
-  }, []);
+    setActiveDeviceId(null);
+    void scanWindowsBluetooth(false);
+  }, [scanWindowsBluetooth]);
+
+  const handleToggleDemoMode = useCallback(
+    (enabled: boolean) => {
+      audioFeedback.stopLocatorChirp();
+      setRingingSide(null);
+      if (enabled) {
+        setActiveDeviceId((prev) => prev ?? 'cmf-buds-pro-2');
+        setConnection({
+          mode: 'demo',
+          connecting: false,
+          scanning: false,
+          batteryLive: true,
+        });
+      } else {
+        setActiveDeviceId(null);
+        setConnection({
+          mode: 'disconnected',
+          connecting: false,
+          scanning: false,
+        });
+        connectionModeRef.current = 'disconnected';
+        void scanWindowsBluetooth(false);
+      }
+    },
+    [scanWindowsBluetooth]
+  );
 
   const handleUpdateGesture = useCallback(
     (side: 'left' | 'right', gesture: keyof EarbudGestures, action: GestureAction) => {
@@ -377,6 +555,7 @@ export default function App() {
   );
 
   const handleResetGestures = useCallback(() => {
+    if (!activeDevice) return;
     const fresh = createInitialDeviceState(activeDevice);
     updateActiveDeviceState((prev) => ({
       ...prev,
@@ -412,7 +591,6 @@ export default function App() {
 
   const activeNavTitle = navItems.find((n) => n.id === activeNav)?.label ?? 'Overview';
 
-  // Subtle ambient lighting backdrop (disabled completely in Low-RAM Lite mode)
   const ambientBackdrop = useMemo(() => {
     if (preferences.graphicsMode === 'lite' || preferences.accentTone === 'off') {
       return undefined;
@@ -445,9 +623,8 @@ export default function App() {
                 : 'min-h-[680px] max-w-[1200px] rounded-2xl'
             }`}
           >
-            {/* Windows 11 Translucent Title Bar (3-zone contract) */}
+            {/* Windows 11 Translucent Title Bar */}
             <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-white/[0.08] px-5 select-none">
-              {/* Zone 1: Brand Wordmark + Context Breadcrumb */}
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
                   Nothing X
@@ -460,18 +637,17 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Zone 2 & 3: Single Bluetooth Action + Native Windows Window Controls */}
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={
-                    connection.connected
+                    connection.mode === 'rfcomm'
                       ? handleDisconnectBluetooth
                       : handleConnectBluetooth
                   }
                   disabled={connection.connecting}
                   className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D71921] ${
-                    connection.connected
+                    connection.mode === 'rfcomm'
                       ? 'border-[#D71921]/50 bg-[#D71921]/15 text-white hover:bg-[#D71921]/25'
                       : 'border-white/[0.1] bg-white/[0.05] text-zinc-200 hover:bg-white/[0.1]'
                   }`}
@@ -480,8 +656,10 @@ export default function App() {
                   <span className="hidden sm:inline">
                     {connection.connecting
                       ? 'Pairing...'
-                      : connection.connected
-                      ? 'Bluetooth Connected'
+                      : connection.mode === 'rfcomm'
+                      ? 'RFCOMM Connected'
+                      : connection.mode === 'bluetooth_audio'
+                      ? 'Link RFCOMM'
                       : 'Connect Bluetooth'}
                   </span>
                 </button>
@@ -530,32 +708,47 @@ export default function App() {
 
             {/* Body Split: Sidebar Rail + Active Workspace */}
             <div className="flex flex-1 flex-col md:flex-row min-h-0">
-              {/* Left Sidebar Navigation */}
               <aside className="flex w-full shrink-0 flex-col justify-between border-b border-white/[0.08] md:w-60 md:border-b-0 md:border-r p-4 gap-5">
                 <div className="space-y-5">
-                  {/* Device Selector */}
+                  {/* Honest Active Device Indicator (or Demo Switcher when Demo Mode is explicitly enabled) */}
                   <div className="space-y-1.5">
-                    <label
-                      htmlFor="device-selector"
-                      className="block px-1 text-xs font-medium text-zinc-400"
-                    >
-                      Active Device
-                    </label>
-                    <select
-                      id="device-selector"
-                      value={activeDevice.id}
-                      onChange={(e) => {
-                        setSelectedDeviceId(e.target.value);
-                        handleRingBuds(null);
-                      }}
-                      className="w-full min-h-[40px] rounded-xl border border-white/[0.1] bg-[#14171E] px-3 py-2 text-sm font-medium text-white hover:border-white/20 focus:border-[#D71921] focus:outline-none cursor-pointer"
-                    >
-                      {NOTHING_DEVICES.map((d) => (
-                        <option key={d.id} value={d.id} className="bg-[#111318] text-zinc-100">
-                          {d.name}
-                        </option>
-                      ))}
-                    </select>
+                    <span className="block px-1 text-xs font-medium text-zinc-400">
+                      {connection.mode === 'demo' ? 'Demo Device' : 'Active Device'}
+                    </span>
+
+                    {connection.mode === 'demo' && activeDevice ? (
+                      <select
+                        aria-label="Select demo device"
+                        value={activeDevice.id}
+                        onChange={(e) => {
+                          setActiveDeviceId(e.target.value);
+                          handleRingBuds(null);
+                        }}
+                        className="w-full min-h-[40px] rounded-xl border border-white/[0.1] bg-[#14171E] px-3 py-2 text-sm font-medium text-white hover:border-white/20 focus:border-[#D71921] focus:outline-none cursor-pointer"
+                      >
+                        {NOTHING_DEVICES.map((d) => (
+                          <option key={d.id} value={d.id} className="bg-[#111318] text-zinc-100">
+                            {d.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : activeDevice && connection.mode !== 'disconnected' ? (
+                      <div className="rounded-xl border border-white/[0.1] bg-white/[0.04] px-3.5 py-2.5">
+                        <div className="truncate text-sm font-semibold text-white">
+                          {connection.detectedName || activeDevice.name}
+                        </div>
+                        <div className="text-xs text-zinc-400">
+                          {connection.mode === 'rfcomm'
+                            ? 'RFCOMM Active'
+                            : 'Windows Bluetooth'}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5">
+                        <div className="text-sm font-medium text-zinc-300">Not Connected</div>
+                        <div className="text-xs text-zinc-500">Waiting for Bluetooth</div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Navigation Links */}
@@ -603,72 +796,35 @@ export default function App() {
               </aside>
 
               {/* Main Scrollable Content Area */}
-              <div className="flex-1 overflow-y-auto p-6 sm:p-8">
-                {activeNav === 'overview' && (
-                  <OverviewPanel
-                    device={activeDevice}
-                    state={activeState}
-                    graphicsMode={preferences.graphicsMode}
-                    accentTone={preferences.accentTone}
-                    onSetAncMode={handleSetAncMode}
-                    onSetAncIntensity={handleSetAncIntensity}
-                    onToggleLowLatency={handleToggleLowLatency}
-                    onToggleInEar={handleToggleInEar}
-                    onToggleBassEnhance={handleToggleBassEnhance}
-                    onToggleSpatial={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-                    }
-                    onNavigate={setActiveNav}
-                  />
+              <div className="flex-1 overflow-y-auto p-6 sm:p-8 space-y-6">
+                {/* Inline Banner when detected via Windows Bluetooth Audio but RFCOMM controls are not yet linked */}
+                {connection.mode === 'bluetooth_audio' && activeDevice && activeNav !== 'device' && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/15 bg-white/[0.05] px-5 py-3.5">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-sm font-semibold text-white">
+                        {connection.detectedName || activeDevice.name} connected via Windows
+                        Bluetooth
+                      </div>
+                      <p className="text-xs text-zinc-400">
+                        Link the Bluetooth RFCOMM control channel to unlock live Noise Cancellation,
+                        Equalizer, Gestures, and battery percentages.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleConnectBluetooth}
+                      disabled={connection.connecting}
+                      className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <Bluetooth className="h-3.5 w-3.5" />
+                      <span>
+                        {connection.connecting ? 'Linking...' : 'Link RFCOMM Controls'}
+                      </span>
+                    </button>
+                  </div>
                 )}
 
-                {activeNav === 'noise' && (
-                  <NoiseControlPanel
-                    device={activeDevice}
-                    state={activeState}
-                    graphicsMode={preferences.graphicsMode}
-                    onSetAncMode={handleSetAncMode}
-                    onSetAncIntensity={handleSetAncIntensity}
-                    onToggleWindReduction={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, windReduction: val }))
-                    }
-                    onTogglePersonalizedAnc={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, personalizedAnc: val }))
-                    }
-                  />
-                )}
-
-                {activeNav === 'equalizer' && (
-                  <EqualizerPanel
-                    device={activeDevice}
-                    state={activeState}
-                    graphicsMode={preferences.graphicsMode}
-                    onSelectPreset={handleSelectEqPreset}
-                    onChangeCustomBand={handleChangeCustomBand}
-                    onResetCustomEq={handleResetCustomEq}
-                    onToggleBassEnhance={handleToggleBassEnhance}
-                    onChangeBassLevel={handleChangeBassLevel}
-                    onToggleSpatial={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-                    }
-                    onTogglePersonalSound={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, personalSound: val }))
-                    }
-                  />
-                )}
-
-                {activeNav === 'gestures' && (
-                  <GesturesPanel
-                    device={activeDevice}
-                    state={activeState}
-                    graphicsMode={preferences.graphicsMode}
-                    onUpdateGesture={handleUpdateGesture}
-                    onUpdateSmartDial={handleUpdateSmartDial}
-                    onResetGestures={handleResetGestures}
-                  />
-                )}
-
-                {activeNav === 'device' && (
+                {activeNav === 'device' ? (
                   <DeviceSystemPanel
                     device={activeDevice}
                     state={activeState}
@@ -685,21 +841,122 @@ export default function App() {
                     onUpdatePreferences={handleUpdatePreferences}
                     onConnectBluetooth={handleConnectBluetooth}
                     onDisconnectBluetooth={handleDisconnectBluetooth}
+                    onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
+                    onToggleDemoMode={handleToggleDemoMode}
                   />
+                ) : !activeDevice || !activeState || connection.mode === 'disconnected' ? (
+                  <DisconnectedView
+                    sectionTitle={activeNavTitle}
+                    connection={connection}
+                    graphicsMode={preferences.graphicsMode}
+                    onConnectBluetooth={handleConnectBluetooth}
+                    onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
+                    onEnableDemoMode={() => handleToggleDemoMode(true)}
+                  />
+                ) : (
+                  <>
+                    {activeNav === 'overview' && (
+                      <OverviewPanel
+                        device={activeDevice}
+                        state={activeState}
+                        graphicsMode={preferences.graphicsMode}
+                        accentTone={preferences.accentTone}
+                        detectedName={connection.detectedName}
+                        liveFirmware={connection.liveFirmware}
+                        batteryLive={batteryLive}
+                        controlsLocked={controlsLocked}
+                        onSetAncMode={handleSetAncMode}
+                        onSetAncIntensity={handleSetAncIntensity}
+                        onToggleLowLatency={handleToggleLowLatency}
+                        onToggleInEar={handleToggleInEar}
+                        onToggleBassEnhance={handleToggleBassEnhance}
+                        onToggleSpatial={(val) =>
+                          updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
+                        }
+                        onNavigate={setActiveNav}
+                      />
+                    )}
+
+                    {activeNav === 'noise' && (
+                      <div
+                        className={
+                          controlsLocked ? 'opacity-45 pointer-events-none select-none' : ''
+                        }
+                        aria-disabled={controlsLocked}
+                      >
+                        <NoiseControlPanel
+                          device={activeDevice}
+                          state={activeState}
+                          graphicsMode={preferences.graphicsMode}
+                          onSetAncMode={handleSetAncMode}
+                          onSetAncIntensity={handleSetAncIntensity}
+                          onToggleWindReduction={(val) =>
+                            updateActiveDeviceState((prev) => ({ ...prev, windReduction: val }))
+                          }
+                          onTogglePersonalizedAnc={(val) =>
+                            updateActiveDeviceState((prev) => ({ ...prev, personalizedAnc: val }))
+                          }
+                        />
+                      </div>
+                    )}
+
+                    {activeNav === 'equalizer' && (
+                      <div
+                        className={
+                          controlsLocked ? 'opacity-45 pointer-events-none select-none' : ''
+                        }
+                        aria-disabled={controlsLocked}
+                      >
+                        <EqualizerPanel
+                          device={activeDevice}
+                          state={activeState}
+                          graphicsMode={preferences.graphicsMode}
+                          onSelectPreset={handleSelectEqPreset}
+                          onChangeCustomBand={handleChangeCustomBand}
+                          onResetCustomEq={handleResetCustomEq}
+                          onToggleBassEnhance={handleToggleBassEnhance}
+                          onChangeBassLevel={handleChangeBassLevel}
+                          onToggleSpatial={(val) =>
+                            updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
+                          }
+                          onTogglePersonalSound={(val) =>
+                            updateActiveDeviceState((prev) => ({ ...prev, personalSound: val }))
+                          }
+                        />
+                      </div>
+                    )}
+
+                    {activeNav === 'gestures' && (
+                      <div
+                        className={
+                          controlsLocked ? 'opacity-45 pointer-events-none select-none' : ''
+                        }
+                        aria-disabled={controlsLocked}
+                      >
+                        <GesturesPanel
+                          device={activeDevice}
+                          state={activeState}
+                          graphicsMode={preferences.graphicsMode}
+                          onUpdateGesture={handleUpdateGesture}
+                          onUpdateSmartDial={handleUpdateSmartDial}
+                          onResetGestures={handleResetGestures}
+                        />
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
           </main>
         ) : (
-          /* Minimized to Windows System Tray state */
           <div className="flex max-w-md flex-col items-center gap-5 text-center px-6">
             <div className="space-y-2">
               <h1 className="text-xl font-semibold text-white">
                 Nothing X is running in the system tray
               </h1>
               <p className="text-sm text-zinc-400">
-                Click the Nothing X icon in the bottom-right taskbar tray for instant noise
-                control, EQ, and battery checks, or restore the full window anytime.
+                Click the Nothing X icon in the bottom-right taskbar tray for instant quick
+                controls, or restore the full window anytime.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3">
@@ -732,7 +989,7 @@ export default function App() {
         connection={connection}
         ringingSide={ringingSide}
         onSelectDevice={(id) => {
-          setSelectedDeviceId(id);
+          setActiveDeviceId(id);
           handleRingBuds(null);
         }}
         onSetAncMode={handleSetAncMode}
@@ -752,6 +1009,7 @@ export default function App() {
           })
         }
         onConnectBluetooth={handleConnectBluetooth}
+        onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
         onClose={() => setTrayOpen(false)}
       />
 
@@ -761,6 +1019,7 @@ export default function App() {
         trayOpen={trayOpen}
         device={activeDevice}
         state={activeState}
+        connection={connection}
         graphicsMode={preferences.graphicsMode}
         onToggleWindow={() => setWindowOpen((prev) => !prev)}
         onToggleTray={() => setTrayOpen((prev) => !prev)}

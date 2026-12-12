@@ -268,3 +268,54 @@ export function createInitialDeviceState(spec: NothingDeviceSpec): DeviceRuntime
     },
   };
 }
+
+/**
+ * Matches a Windows Bluetooth device name (e.g. "CMF Buds Pro 2", "CMF Buds 2 Pro",
+ * "Nothing Ear (a)") or RFCOMM SKU code (e.g. "B172", "B171") to a supported NothingDeviceSpec.
+ */
+export function matchNothingDevice(input: string): NothingDeviceSpec | null {
+  const normalized = input.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!normalized) return null;
+
+  // Match exact hardware SKU model codes first (from RFCOMM firmware responses)
+  for (const device of NOTHING_DEVICES) {
+    if (normalized.includes(device.modelCode.toLowerCase())) {
+      return device;
+    }
+  }
+
+  // Match specific CMF and Nothing product names (most specific first)
+  if (
+    (normalized.includes('cmf') || normalized.includes('buds')) &&
+    normalized.includes('pro') &&
+    normalized.includes('2')
+  ) {
+    return NOTHING_DEVICES.find((d) => d.id === 'cmf-buds-pro-2') ?? null;
+  }
+
+  if (normalized.includes('cmf') && normalized.includes('buds') && normalized.includes('2')) {
+    return NOTHING_DEVICES.find((d) => d.id === 'cmf-buds-2') ?? null;
+  }
+
+  if (normalized.includes('cmf') && normalized.includes('buds')) {
+    return NOTHING_DEVICES.find((d) => d.id === 'cmf-buds-2') ?? null;
+  }
+
+  if (normalized.includes('headphone') && (normalized.includes('nothing') || normalized.includes('1'))) {
+    return NOTHING_DEVICES.find((d) => d.id === 'headphone-1') ?? null;
+  }
+
+  if (normalized.includes('ear') && /\ba\b/.test(normalized)) {
+    return NOTHING_DEVICES.find((d) => d.id === 'ear-a') ?? null;
+  }
+
+  if (normalized.includes('ear') && /\b2\b/.test(normalized)) {
+    return NOTHING_DEVICES.find((d) => d.id === 'ear-2') ?? null;
+  }
+
+  if (normalized.includes('nothing') && normalized.includes('ear')) {
+    return NOTHING_DEVICES.find((d) => d.id === 'ear-2024') ?? null;
+  }
+
+  return null;
+}

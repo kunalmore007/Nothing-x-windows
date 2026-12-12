@@ -1,4 +1,12 @@
-import type { AncIntensity, AncMode, CustomEqBands, EqPresetId } from '../types/nothing';
+import { matchNothingDevice } from '../data/devices';
+import type {
+  AncIntensity,
+  AncMode,
+  BatteryState,
+  CustomEqBands,
+  EqPresetId,
+  NothingDeviceSpec,
+} from '../types/nothing';
 
 // Authentic Nothing / CMF Bluetooth RFCOMM Serial Port Profile UUIDs (used by ear-web & nothing-x-mac)
 export const NOTHING_RFCOMM_UUIDS = [
@@ -11,6 +19,8 @@ interface SerialPortLike {
   close(): Promise<void>;
   readable: ReadableStream<Uint8Array> | null;
   writable: WritableStream<Uint8Array> | null;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
   getInfo?: () => { bluetoothServiceClassId?: string; usbVendorId?: number };
 }
 
@@ -21,6 +31,13 @@ interface NavigatorWithSerial extends Navigator {
       allowedBluetoothServiceClassIds?: string[];
     }): Promise<SerialPortLike>;
   };
+}
+
+export interface RfcommCallbacks {
+  onModelDetected?: (spec: NothingDeviceSpec, firmware?: string) => void;
+  onBatteryUpdate?: (battery: Partial<BatteryState>) => void;
+  onAncUpdate?: (mode: AncMode, intensity?: AncIntensity) => void;
+  onDisconnect?: () => void;
 }
 
 /**
@@ -78,17 +95,26 @@ export function isWebSerialSupported(): boolean {
 export class NothingRfcommBridge {
   private port: SerialPortLike | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private callbacks: RfcommCallbacks = {};
   private sequence = 1;
+  private rxBuffer: number[] = [];
+  private reading = false;
+  private boundDisconnectHandler: (() => void) | null = null;
 
   get isConnected(): boolean {
     return this.port !== null && this.writer !== null;
+  }
+
+  setCallbacks(callbacks: RfcommCallbacks): void {
+    this.callbacks = callbacks;
   }
 
   async connect(): Promise<{ label: string }> {
     const nav = navigator as NavigatorWithSerial;
     if (!nav.serial) {
       throw new Error(
-        'Web Serial Bluetooth is unavailable in this browser. Use Chrome or Edge on Windows 10/11 to pair directly over Bluetooth RFCOMM.'
+        'Web Serial Bluetooth is unavailable in this environment. Make sure your Nothing or CMF earbuds are paired in Windows Bluetooth settings.'
       );
     }
 
@@ -100,26 +126,175 @@ export class NothingRfcommBridge {
     await port.open({ baudRate: 115200 });
     this.port = port;
     this.writer = port.writable ? port.writable.getWriter() : null;
+    this.rxBuffer = [];
 
-    // Request battery & firmware telemetry upon connecting
+    this.boundDisconnectHandler = () => {
+      void this.disconnect();
+      this.callbacks.onDisconnect?.();
+    };
+    port.addEventListener?.('disconnect', this.boundDisconnectHandler);
+
+    if (port.readable) {
+      void this.startReadLoop(port.readable);
+    }
+
+    // Request device model/firmware, battery, and ANC status immediately upon connecting
+    await this.sendCommand(0xc042, []);
     await this.sendCommand(0xc007, []);
+    await this.sendCommand(0xc01e, []);
 
     return { label: 'Bluetooth RFCOMM (Windows)' };
   }
 
   async disconnect(): Promise<void> {
+    this.reading = false;
     try {
+      if (this.port && this.boundDisconnectHandler) {
+        this.port.removeEventListener?.('disconnect', this.boundDisconnectHandler);
+        this.boundDisconnectHandler = null;
+      }
+      if (this.reader) {
+        try {
+          await this.reader.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          this.reader.releaseLock();
+        } catch {
+          // ignore
+        }
+        this.reader = null;
+      }
       if (this.writer) {
-        this.writer.releaseLock();
+        try {
+          this.writer.releaseLock();
+        } catch {
+          // ignore
+        }
         this.writer = null;
       }
       if (this.port) {
-        await this.port.close();
+        try {
+          await this.port.close();
+        } catch {
+          // ignore
+        }
         this.port = null;
       }
     } catch {
+      this.reader = null;
       this.writer = null;
       this.port = null;
+    }
+  }
+
+  private async startReadLoop(readable: ReadableStream<Uint8Array>): Promise<void> {
+    this.reading = true;
+    this.reader = readable.getReader();
+    try {
+      while (this.reading && this.reader) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          for (let i = 0; i < value.length; i++) {
+            this.rxBuffer.push(value[i]);
+          }
+          this.drainFrames();
+        }
+      }
+    } catch {
+      // Port closed or disconnected
+    } finally {
+      if (this.reading) {
+        this.reading = false;
+        await this.disconnect();
+        this.callbacks.onDisconnect?.();
+      }
+    }
+  }
+
+  private drainFrames(): void {
+    while (this.rxBuffer.length >= 10) {
+      // Align to magic header 0x55 0x60
+      if (this.rxBuffer[0] !== 0x55 || this.rxBuffer[1] !== 0x60) {
+        this.rxBuffer.shift();
+        continue;
+      }
+      const payloadLen = this.rxBuffer[5];
+      const totalLen = 8 + payloadLen + 2;
+      if (this.rxBuffer.length < totalLen) {
+        return; // wait for remaining bytes
+      }
+      const frame = this.rxBuffer.splice(0, totalLen);
+      const cmdId = frame[3] | (frame[4] << 8);
+      const payload = frame.slice(8, 8 + payloadLen);
+      this.handlePacket(cmdId, payload);
+    }
+  }
+
+  private handlePacket(cmdId: number, payload: number[]): void {
+    // Battery telemetry packets (0xC007 response or 0xE001 unsolicited battery update)
+    if (cmdId === 0xc007 || cmdId === 0xe001 || cmdId === 0x4007) {
+      const update: Partial<BatteryState> = {};
+      // Format: [count, id1, val1, id2, val2, ...] where id 0x02=left, 0x03=right, 0x04=case
+      if (payload.length >= 3) {
+        const count = payload[0];
+        for (let i = 0; i < count; i++) {
+          const offset = 1 + i * 2;
+          if (offset + 1 >= payload.length) break;
+          const id = payload[offset];
+          const rawVal = payload[offset + 1];
+          const charging = (rawVal & 0x80) !== 0;
+          const pct = rawVal & 0x7f;
+          if (pct <= 100) {
+            if (id === 0x02) {
+              update.left = pct;
+              update.leftCharging = charging;
+            } else if (id === 0x03) {
+              update.right = pct;
+              update.rightCharging = charging;
+            } else if (id === 0x04) {
+              update.case = pct;
+              update.caseCharging = charging;
+            }
+          }
+        }
+      }
+      if (Object.keys(update).length > 0) {
+        this.callbacks.onBatteryUpdate?.(update);
+      }
+      return;
+    }
+
+    // Firmware / Model ASCII string packets (0xC042 / 0xC006)
+    if (cmdId === 0xc042 || cmdId === 0x4042 || cmdId === 0xc006) {
+      const ascii = String.fromCharCode(...payload.filter((b) => b >= 32 && b <= 126)).trim();
+      if (ascii) {
+        const matched = matchNothingDevice(ascii);
+        if (matched) {
+          this.callbacks.onModelDetected?.(matched, ascii);
+        }
+      }
+      return;
+    }
+
+    // ANC state packet (0xC01E / 0xE003 / 0x401E)
+    if ((cmdId === 0xc01e || cmdId === 0xe003 || cmdId === 0x401e) && payload.length >= 2) {
+      const modeByte = payload[1];
+      if (modeByte === 0x05) {
+        this.callbacks.onAncUpdate?.('off');
+      } else if (modeByte === 0x07) {
+        this.callbacks.onAncUpdate?.('transparency');
+      } else if (modeByte === 0x01) {
+        this.callbacks.onAncUpdate?.('anc', 'high');
+      } else if (modeByte === 0x02) {
+        this.callbacks.onAncUpdate?.('anc', 'mid');
+      } else if (modeByte === 0x03) {
+        this.callbacks.onAncUpdate?.('anc', 'low');
+      } else if (modeByte === 0x04) {
+        this.callbacks.onAncUpdate?.('anc', 'adaptive');
+      }
     }
   }
 

@@ -120,13 +120,17 @@ export interface AppPreferences {
   showBatteryInTray: boolean;
 }
 
-export type ConnectionTransport = 'preview' | 'rfcomm';
+export type ConnectionMode = 'disconnected' | 'bluetooth_audio' | 'rfcomm' | 'demo';
 
 export interface ConnectionStatus {
-  transport: ConnectionTransport;
-  connected: boolean;
+  mode: ConnectionMode;
   connecting: boolean;
+  scanning: boolean;
+  detectedName?: string;
+  detectedAddress?: string;
   portLabel?: string;
+  liveFirmware?: string;
+  batteryLive?: boolean;
   lastError?: string;
   lastSyncedAt?: number;
 }
