@@ -1,6 +1,6 @@
 [package]
 name = "nothing-x-windows"
-version = "1.1.0"
+version = "1.2.0"
 description = "Lightweight dark-mode Windows companion app for Nothing & CMF audio devices"
 edition = "2021"
 

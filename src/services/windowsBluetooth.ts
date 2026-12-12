@@ -31,6 +31,31 @@ export function isRunningInWindowsDesktop(): boolean {
   return getTauriInvoke() !== null;
 }
 
+export async function openNativeMainWindow(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('open_main_window');
+}
+
+export async function hideNativeMainWindow(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('hide_main_window');
+}
+
+export async function toggleNativeTrayFlyout(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('toggle_tray_flyout');
+}
+
+export async function hideNativeTrayFlyout(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('hide_tray_flyout');
+}
+
+export async function quitNativeApp(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('quit_app');
+}
+
 /**
  * Queries connected Nothing / CMF audio devices on Windows via native Win32 Bluetooth APIs
  * (when running inside the Windows desktop app) or browser MediaDevices audio endpoints.

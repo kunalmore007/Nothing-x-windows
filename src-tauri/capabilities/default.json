@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Nothing X main window",
-  "windows": ["main"],
+  "description": "Default capability for Nothing X main and tray-flyout windows",
+  "windows": ["main", "tray-flyout"],
   "permissions": [
     "core:default"
   ]

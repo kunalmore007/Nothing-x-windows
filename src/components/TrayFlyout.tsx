@@ -23,6 +23,7 @@ import { DeviceVisual } from './DeviceVisual';
 
 interface TrayFlyoutProps {
   open: boolean;
+  standalone?: boolean;
   windowOpen: boolean;
   device: NothingDeviceSpec | null;
   state: DeviceRuntimeState | null;
@@ -47,6 +48,7 @@ interface TrayFlyoutProps {
 
 export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
   open,
+  standalone = false,
   windowOpen,
   device,
   state,
@@ -68,7 +70,7 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
   onScanWindowsBluetooth,
   onClose,
 }) => {
-  if (!open) return null;
+  if (!open && !standalone) return null;
 
   const flyoutClass =
     preferences.graphicsMode === 'acrylic' ? 'nx-flyout-acrylic' : 'nx-flyout-lite';
@@ -82,11 +84,15 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
     ? ['high', 'mid', 'low', 'adaptive']
     : ['high', 'mid', 'low'];
 
+  const containerClasses = standalone
+    ? `flex min-h-screen w-full flex-col justify-between p-4 text-zinc-100 ${flyoutClass}`
+    : `fixed bottom-16 right-4 z-50 w-[348px] max-w-[calc(100vw-2rem)] rounded-2xl p-4 text-zinc-100 transition-opacity duration-150 ${flyoutClass}`;
+
   return (
     <div
       role="dialog"
       aria-label="Nothing X Tray Quick Controls"
-      className={`fixed bottom-16 right-4 z-50 w-[348px] max-w-[calc(100vw-2rem)] rounded-2xl p-4 text-zinc-100 transition-opacity duration-150 ${flyoutClass}`}
+      className={containerClasses}
     >
       {isDisconnected ? (
         <div className="space-y-4">
@@ -441,11 +447,16 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
           type="button"
           onClick={() => {
             onToggleWindow();
-            if (!windowOpen) onClose();
+            if (!windowOpen && !standalone) onClose();
           }}
           className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white hover:bg-white/[0.14] transition-colors cursor-pointer whitespace-nowrap"
         >
-          {windowOpen ? (
+          {standalone ? (
+            <>
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>Open Full Window</span>
+            </>
+          ) : windowOpen ? (
             <>
               <Minimize2 className="h-3.5 w-3.5" />
               <span>Minimize Window</span>

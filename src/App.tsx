@@ -23,7 +23,14 @@ import { WindowsTaskbar } from './components/WindowsTaskbar';
 import { createInitialDeviceState, NOTHING_DEVICES } from './data/devices';
 import { audioFeedback } from './services/audioFeedback';
 import { nothingBridge } from './services/nothingProtocol';
-import { detectConnectedNothingDevice } from './services/windowsBluetooth';
+import {
+  detectConnectedNothingDevice,
+  hideNativeMainWindow,
+  hideNativeTrayFlyout,
+  isRunningInWindowsDesktop,
+  openNativeMainWindow,
+  toggleNativeTrayFlyout,
+} from './services/windowsBluetooth';
 import type {
   AncIntensity,
   AncMode,
@@ -100,6 +107,12 @@ function loadPreferences(): AppPreferences {
 }
 
 export default function App() {
+  const isStandaloneTray = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('view') === 'tray';
+  }, []);
+  const isNativeDesktop = useMemo(() => isRunningInWindowsDesktop(), []);
+
   // Start with no active device selected until real Windows Bluetooth or RFCOMM connects
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
   const [deviceStates, setDeviceStates] =
@@ -132,7 +145,7 @@ export default function App() {
   const controlsLocked = connection.mode !== 'rfcomm' && connection.mode !== 'demo';
   const batteryLive = Boolean(connection.batteryLive || connection.mode === 'demo');
 
-  // Persist user preferences & per-device settings
+  // Persist user preferences & per-device settings and sync across native main/tray windows
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.deviceStates, JSON.stringify(deviceStates));
@@ -148,6 +161,18 @@ export default function App() {
       // ignore
     }
   }, [preferences]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEYS.deviceStates) {
+        setDeviceStates(loadInitialStates());
+      } else if (e.key === STORAGE_KEYS.preferences) {
+        setPreferences(loadPreferences());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   // Automatic Windows Bluetooth detection (native Win32 in desktop app + MediaDevices fallback)
   const scanWindowsBluetooth = useCallback(async (manual = false) => {
@@ -604,21 +629,64 @@ export default function App() {
   const windowClass =
     preferences.graphicsMode === 'acrylic' ? 'nx-window-acrylic' : 'nx-window-lite';
 
+  // Independent native Windows system tray flyout window (?view=tray)
+  if (isStandaloneTray) {
+    return (
+      <TrayFlyout
+        open
+        standalone
+        windowOpen={false}
+        device={activeDevice}
+        state={activeState}
+        preferences={preferences}
+        connection={connection}
+        ringingSide={ringingSide}
+        onSelectDevice={(id) => {
+          setActiveDeviceId(id);
+          handleRingBuds(null);
+        }}
+        onSetAncMode={handleSetAncMode}
+        onSetAncIntensity={handleSetAncIntensity}
+        onSelectEqPreset={handleSelectEqPreset}
+        onToggleBassEnhance={handleToggleBassEnhance}
+        onToggleLowLatency={handleToggleLowLatency}
+        onToggleInEar={handleToggleInEar}
+        onToggleSpatial={(val) =>
+          updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
+        }
+        onToggleRing={() => handleRingBuds(ringingSide ? null : 'both')}
+        onToggleWindow={() => void openNativeMainWindow()}
+        onToggleLiteMode={() =>
+          handleUpdatePreferences({
+            graphicsMode: preferences.graphicsMode === 'acrylic' ? 'lite' : 'acrylic',
+          })
+        }
+        onConnectBluetooth={handleConnectBluetooth}
+        onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
+        onClose={() => void hideNativeTrayFlyout()}
+      />
+    );
+  }
+
   return (
     <div
-      className="relative flex min-h-screen w-full flex-col bg-[#07080B] text-zinc-100 pb-12"
+      className={`relative flex min-h-screen w-full flex-col bg-[#07080B] text-zinc-100 ${
+        isNativeDesktop ? 'pb-0' : 'pb-12'
+      }`}
       style={ambientBackdrop ? { backgroundImage: ambientBackdrop } : undefined}
     >
       {/* Desktop Canvas Area */}
       <div
         className={`flex flex-1 items-center justify-center ${
-          windowMaximized ? 'p-0' : 'p-3 sm:p-6 lg:p-8'
+          isNativeDesktop || windowMaximized ? 'p-0' : 'p-3 sm:p-6 lg:p-8'
         }`}
       >
-        {windowOpen ? (
+        {windowOpen || isNativeDesktop ? (
           <main
             className={`flex w-full flex-col overflow-hidden transition-all duration-200 ${windowClass} ${
-              windowMaximized
+              isNativeDesktop
+                ? 'h-screen max-w-none rounded-none border-0'
+                : windowMaximized
                 ? 'h-[calc(100vh-3rem)] max-w-none rounded-none'
                 : 'min-h-[680px] max-w-[1200px] rounded-2xl'
             }`}
@@ -664,45 +732,57 @@ export default function App() {
                   </span>
                 </button>
 
-                <div className="ml-1 flex items-center gap-1 border-l border-white/[0.08] pl-2">
+                {isNativeDesktop ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setWindowOpen(false);
-                      if (preferences.minimizeToTray) setTrayOpen(true);
-                    }}
-                    title="Minimize to System Tray"
-                    aria-label="Minimize to System Tray"
-                    className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                    onClick={() => void hideNativeMainWindow()}
+                    title="Hide to Windows System Tray"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 text-xs font-medium text-zinc-300 hover:bg-white/[0.08] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Minus className="h-3.5 w-3.5" />
+                    <span>Hide to Tray</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setWindowMaximized((m) => !m)}
-                    title={windowMaximized ? 'Restore Window' : 'Maximize Window'}
-                    aria-label={windowMaximized ? 'Restore Window' : 'Maximize Window'}
-                    className="hidden sm:flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
-                  >
-                    {windowMaximized ? (
-                      <Minimize2 className="h-3.5 w-3.5" />
-                    ) : (
-                      <Maximize2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setWindowOpen(false);
-                      setTrayOpen(false);
-                    }}
-                    title="Close to System Tray"
-                    aria-label="Close to System Tray"
-                    className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-[#D71921] hover:text-white transition-colors cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                ) : (
+                  <div className="ml-1 flex items-center gap-1 border-l border-white/[0.08] pl-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWindowOpen(false);
+                        if (preferences.minimizeToTray) setTrayOpen(true);
+                      }}
+                      title="Minimize to System Tray"
+                      aria-label="Minimize to System Tray"
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWindowMaximized((m) => !m)}
+                      title={windowMaximized ? 'Restore Window' : 'Maximize Window'}
+                      aria-label={windowMaximized ? 'Restore Window' : 'Maximize Window'}
+                      className="hidden sm:flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                    >
+                      {windowMaximized ? (
+                        <Minimize2 className="h-3.5 w-3.5" />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWindowOpen(false);
+                        setTrayOpen(false);
+                      }}
+                      title="Close to System Tray"
+                      aria-label="Close to System Tray"
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 hover:bg-[#D71921] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             </header>
 
@@ -783,14 +863,22 @@ export default function App() {
                 <div className="hidden md:block border-t border-white/[0.07] pt-4">
                   <button
                     type="button"
-                    onClick={() => setTrayOpen((prev) => !prev)}
+                    onClick={() => {
+                      if (isNativeDesktop) {
+                        void toggleNativeTrayFlyout();
+                      } else {
+                        setTrayOpen((prev) => !prev);
+                      }
+                    }}
                     className="flex w-full min-h-[40px] items-center justify-between rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
                       <PanelBottomOpen className="h-3.5 w-3.5 text-zinc-400" />
                       <span>Tray Quick Controls</span>
                     </span>
-                    <span className="font-mono-tabular text-[11px] text-zinc-500">Alt+N</span>
+                    <span className="font-mono-tabular text-[11px] text-zinc-500">
+                      {isNativeDesktop ? 'Popout' : 'Alt+N'}
+                    </span>
                   </button>
                 </div>
               </aside>
@@ -979,51 +1067,54 @@ export default function App() {
         )}
       </div>
 
-      {/* System Tray Quick-Control Flyout */}
-      <TrayFlyout
-        open={trayOpen}
-        windowOpen={windowOpen}
-        device={activeDevice}
-        state={activeState}
-        preferences={preferences}
-        connection={connection}
-        ringingSide={ringingSide}
-        onSelectDevice={(id) => {
-          setActiveDeviceId(id);
-          handleRingBuds(null);
-        }}
-        onSetAncMode={handleSetAncMode}
-        onSetAncIntensity={handleSetAncIntensity}
-        onSelectEqPreset={handleSelectEqPreset}
-        onToggleBassEnhance={handleToggleBassEnhance}
-        onToggleLowLatency={handleToggleLowLatency}
-        onToggleInEar={handleToggleInEar}
-        onToggleSpatial={(val) =>
-          updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-        }
-        onToggleRing={() => handleRingBuds(ringingSide ? null : 'both')}
-        onToggleWindow={() => setWindowOpen((prev) => !prev)}
-        onToggleLiteMode={() =>
-          handleUpdatePreferences({
-            graphicsMode: preferences.graphicsMode === 'acrylic' ? 'lite' : 'acrylic',
-          })
-        }
-        onConnectBluetooth={handleConnectBluetooth}
-        onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
-        onClose={() => setTrayOpen(false)}
-      />
+      {/* In-browser preview tray & taskbar (hidden in native Windows .exe where real Windows taskbar + tray-flyout window are used) */}
+      {!isNativeDesktop && (
+        <>
+          <TrayFlyout
+            open={trayOpen}
+            windowOpen={windowOpen}
+            device={activeDevice}
+            state={activeState}
+            preferences={preferences}
+            connection={connection}
+            ringingSide={ringingSide}
+            onSelectDevice={(id) => {
+              setActiveDeviceId(id);
+              handleRingBuds(null);
+            }}
+            onSetAncMode={handleSetAncMode}
+            onSetAncIntensity={handleSetAncIntensity}
+            onSelectEqPreset={handleSelectEqPreset}
+            onToggleBassEnhance={handleToggleBassEnhance}
+            onToggleLowLatency={handleToggleLowLatency}
+            onToggleInEar={handleToggleInEar}
+            onToggleSpatial={(val) =>
+              updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
+            }
+            onToggleRing={() => handleRingBuds(ringingSide ? null : 'both')}
+            onToggleWindow={() => setWindowOpen((prev) => !prev)}
+            onToggleLiteMode={() =>
+              handleUpdatePreferences({
+                graphicsMode: preferences.graphicsMode === 'acrylic' ? 'lite' : 'acrylic',
+              })
+            }
+            onConnectBluetooth={handleConnectBluetooth}
+            onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
+            onClose={() => setTrayOpen(false)}
+          />
 
-      {/* Windows 11-style Bottom Taskbar + System Tray Icon */}
-      <WindowsTaskbar
-        windowOpen={windowOpen}
-        trayOpen={trayOpen}
-        device={activeDevice}
-        state={activeState}
-        connection={connection}
-        graphicsMode={preferences.graphicsMode}
-        onToggleWindow={() => setWindowOpen((prev) => !prev)}
-        onToggleTray={() => setTrayOpen((prev) => !prev)}
-      />
+          <WindowsTaskbar
+            windowOpen={windowOpen}
+            trayOpen={trayOpen}
+            device={activeDevice}
+            state={activeState}
+            connection={connection}
+            graphicsMode={preferences.graphicsMode}
+            onToggleWindow={() => setWindowOpen((prev) => !prev)}
+            onToggleTray={() => setTrayOpen((prev) => !prev)}
+          />
+        </>
+      )}
     </div>
   );
 }
