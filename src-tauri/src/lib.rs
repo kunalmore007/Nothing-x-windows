@@ -1,11 +1,13 @@
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
 };
+
+const TRAY_ID: &str = "nothing-x-tray";
+const RFCOMM_STATE_EVENT: &str = "rfcomm://state";
 
 #[derive(Serialize, Clone)]
 struct WindowsBluetoothDevice {
@@ -13,25 +15,55 @@ struct WindowsBluetoothDevice {
     address: String,
     connected: bool,
     remembered: bool,
+    battery: Option<u8>,
+}
+
+#[derive(Serialize, Clone, Default, PartialEq, Eq)]
+struct BatterySnapshot {
+    left: Option<u8>,
+    right: Option<u8>,
+    case: Option<u8>,
+    left_charging: bool,
+    right_charging: bool,
+    case_charging: bool,
+    system_level: Option<u8>,
+    source: Option<String>,
+}
+
+impl BatterySnapshot {
+    fn has_rfcomm_data(&self) -> bool {
+        self.left.is_some() || self.right.is_some() || self.case.is_some()
+    }
 }
 
 #[derive(Serialize, Clone)]
 struct NativeRfcommState {
     connected: bool,
+    connecting: bool,
     address: Option<String>,
     name: Option<String>,
     channel: Option<String>,
-    rx_chunks: Vec<Vec<u8>>,
+    battery: BatterySnapshot,
+    anc_mode: Option<String>,
+    anc_intensity: Option<String>,
+    firmware: Option<String>,
     last_error: Option<String>,
+    rx_packet_count: u32,
 }
 
 struct RfcommInner {
     connected: bool,
+    connecting: bool,
     address: Option<String>,
     name: Option<String>,
     channel: Option<String>,
-    rx_queue: VecDeque<Vec<u8>>,
+    battery: BatterySnapshot,
+    anc_mode: Option<String>,
+    anc_intensity: Option<String>,
+    firmware: Option<String>,
     last_error: Option<String>,
+    rx_packet_count: u32,
+    tx_sequence: u8,
     #[cfg(target_os = "windows")]
     socket_handle: Option<usize>,
 }
@@ -40,13 +72,37 @@ impl Default for RfcommInner {
     fn default() -> Self {
         Self {
             connected: false,
+            connecting: false,
             address: None,
             name: None,
             channel: None,
-            rx_queue: VecDeque::new(),
+            battery: BatterySnapshot::default(),
+            anc_mode: None,
+            anc_intensity: None,
+            firmware: None,
             last_error: None,
+            rx_packet_count: 0,
+            tx_sequence: 1,
             #[cfg(target_os = "windows")]
             socket_handle: None,
+        }
+    }
+}
+
+impl RfcommInner {
+    fn snapshot(&self) -> NativeRfcommState {
+        NativeRfcommState {
+            connected: self.connected,
+            connecting: self.connecting,
+            address: self.address.clone(),
+            name: self.name.clone(),
+            channel: self.channel.clone(),
+            battery: self.battery.clone(),
+            anc_mode: self.anc_mode.clone(),
+            anc_intensity: self.anc_intensity.clone(),
+            firmware: self.firmware.clone(),
+            last_error: self.last_error.clone(),
+            rx_packet_count: self.rx_packet_count,
         }
     }
 }
@@ -54,6 +110,453 @@ impl Default for RfcommInner {
 #[derive(Clone, Default)]
 struct RfcommManager {
     inner: Arc<Mutex<RfcommInner>>,
+}
+
+/// Standard CRC16-MODBUS checksum used in Nothing / CMF RFCOMM frames.
+fn compute_crc16_modbus(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in bytes {
+        crc ^= b as u16;
+        for _ in 0..8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Builds a Nothing / CMF RFCOMM binary packet:
+/// [0x55, 0x60, 0x01, cmdLo, cmdHi, payloadLen, 0x00, seq, ...payload, crcLo, crcHi]
+fn build_nothing_packet(command_id: u16, payload: &[u8], sequence: u8) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x55);
+    frame.push(0x60);
+    frame.push(0x01);
+    frame.push((command_id & 0xFF) as u8);
+    frame.push(((command_id >> 8) & 0xFF) as u8);
+    frame.push(payload.len() as u8);
+    frame.push(0x00);
+    frame.push(sequence);
+    frame.extend_from_slice(payload);
+    let crc = compute_crc16_modbus(&frame);
+    frame.push((crc & 0xFF) as u8);
+    frame.push(((crc >> 8) & 0xFF) as u8);
+    frame
+}
+
+/// Parses a single Nothing / CMF RFCOMM frame into canonical Rust telemetry state.
+/// Returns true if any state changed.
+fn parse_nothing_frame(cmd_le: u16, cmd_be: u16, payload: &[u8], inner: &mut RfcommInner) -> bool {
+    inner.rx_packet_count = inner.rx_packet_count.wrapping_add(1);
+
+    // 1. Battery telemetry packets:
+    //    0x4007 (standard reply to 0xC007), 0xC007, 0xE001 (unsolicited push), 0x8007, 0x0007
+    let is_battery_cmd = matches!(cmd_le, 0x4007 | 0xC007 | 0xE001 | 0x8007 | 0x0007)
+        || matches!(cmd_be, 0x4007 | 0xC007 | 0xE001 | 0x8007 | 0x0007);
+
+    if is_battery_cmd {
+        let mut updated = false;
+
+        // Format A: [count, id1, val1, id2, val2, ...] (Nothing / CMF standard layout)
+        if payload.len() >= 3 {
+            let count = payload[0] as usize;
+            if (1..=6).contains(&count) && payload.len() >= 1 + count * 2 {
+                for i in 0..count {
+                    let offset = 1 + i * 2;
+                    let id = payload[offset];
+                    let raw = payload[offset + 1];
+                    let charging = (raw & 0x80) != 0;
+                    let pct = raw & 0x7F;
+                    if raw == 0xFF || pct > 100 {
+                        continue;
+                    }
+                    match id {
+                        0x02 | 0x01 => {
+                            inner.battery.left = Some(pct);
+                            inner.battery.left_charging = charging;
+                            updated = true;
+                        }
+                        0x03 => {
+                            inner.battery.right = Some(pct);
+                            inner.battery.right_charging = charging;
+                            updated = true;
+                        }
+                        0x04 => {
+                            inner.battery.case = Some(pct);
+                            inner.battery.case_charging = charging;
+                            updated = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Format B: Fallback pair scan if no leading count byte was present
+        if !updated && payload.len() >= 2 {
+            let mut idx = 0;
+            while idx + 1 < payload.len() {
+                let id = payload[idx];
+                let raw = payload[idx + 1];
+                let charging = (raw & 0x80) != 0;
+                let pct = raw & 0x7F;
+                if matches!(id, 0x01..=0x04) && raw != 0xFF && pct <= 100 {
+                    match id {
+                        0x02 | 0x01 => {
+                            inner.battery.left = Some(pct);
+                            inner.battery.left_charging = charging;
+                            updated = true;
+                        }
+                        0x03 => {
+                            inner.battery.right = Some(pct);
+                            inner.battery.right_charging = charging;
+                            updated = true;
+                        }
+                        0x04 => {
+                            inner.battery.case = Some(pct);
+                            inner.battery.case_charging = charging;
+                            updated = true;
+                        }
+                        _ => {}
+                    }
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        if updated {
+            inner.battery.source = Some("rfcomm".to_string());
+        }
+        return updated;
+    }
+
+    // 2. Firmware / Model ASCII string packets (0x4042 / 0xC042 / 0x4006 / 0xC006)
+    let is_firmware_cmd = matches!(cmd_le, 0x4042 | 0xC042 | 0x4006 | 0xC006)
+        || matches!(cmd_be, 0x4042 | 0xC042 | 0x4006 | 0xC006);
+    if is_firmware_cmd {
+        let ascii: String = payload
+            .iter()
+            .copied()
+            .filter(|&b| (32..=126).contains(&b))
+            .map(|b| b as char)
+            .collect();
+        let trimmed = ascii.trim().to_string();
+        if !trimmed.is_empty() {
+            inner.firmware = Some(trimmed);
+            return true;
+        }
+        return false;
+    }
+
+    // 3. ANC state packets (0x401E / 0xC01E / 0xE003 / 0x400F / 0xF00F)
+    let is_anc_cmd = matches!(cmd_le, 0x401E | 0xC01E | 0xE003 | 0x400F | 0xF00F)
+        || matches!(cmd_be, 0x401E | 0xC01E | 0xE003 | 0x400F | 0xF00F);
+    if is_anc_cmd && payload.len() >= 2 {
+        match payload[1] {
+            0x05 => {
+                inner.anc_mode = Some("off".to_string());
+                return true;
+            }
+            0x07 => {
+                inner.anc_mode = Some("transparency".to_string());
+                return true;
+            }
+            0x01 => {
+                inner.anc_mode = Some("anc".to_string());
+                inner.anc_intensity = Some("high".to_string());
+                return true;
+            }
+            0x02 => {
+                inner.anc_mode = Some("anc".to_string());
+                inner.anc_intensity = Some("mid".to_string());
+                return true;
+            }
+            0x03 => {
+                inner.anc_mode = Some("anc".to_string());
+                inner.anc_intensity = Some("low".to_string());
+                return true;
+            }
+            0x04 => {
+                inner.anc_mode = Some("anc".to_string());
+                inner.anc_intensity = Some("adaptive".to_string());
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn drain_nothing_frames(rx_buf: &mut Vec<u8>, inner: &mut RfcommInner) -> bool {
+    let mut any_changed = false;
+    while rx_buf.len() >= 10 {
+        if rx_buf[0] != 0x55 || rx_buf[1] != 0x60 {
+            rx_buf.remove(0);
+            continue;
+        }
+        let payload_len = rx_buf[5] as usize;
+        let total_len = 8 + payload_len + 2;
+        if rx_buf.len() < total_len {
+            break;
+        }
+        let frame: Vec<u8> = rx_buf.drain(0..total_len).collect();
+        let cmd_le = (frame[3] as u16) | ((frame[4] as u16) << 8);
+        let cmd_be = ((frame[3] as u16) << 8) | (frame[4] as u16);
+        let payload = &frame[8..(8 + payload_len)];
+        if parse_nothing_frame(cmd_le, cmd_be, payload, inner) {
+            any_changed = true;
+        }
+    }
+    // Keep buffer bounded if stream ever contains non-Nothing noise
+    if rx_buf.len() > 2048 {
+        rx_buf.clear();
+    }
+    any_changed
+}
+
+fn format_tray_tooltip(state: &NativeRfcommState) -> String {
+    let device_name = state.name.as_deref().unwrap_or("Nothing X");
+    if !state.connected {
+        return "Nothing X for Windows".to_string();
+    }
+    if state.battery.has_rfcomm_data() {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(l) = state.battery.left {
+            parts.push(format!("L {}%", l));
+        }
+        if let Some(r) = state.battery.right {
+            parts.push(format!("R {}%", r));
+        }
+        if let Some(c) = state.battery.case {
+            parts.push(format!("Case {}%", c));
+        }
+        if !parts.is_empty() {
+            return format!("{} · {}", device_name, parts.join(" · "));
+        }
+    }
+    if let Some(sys) = state.battery.system_level {
+        return format!("{} · {}%", device_name, sys);
+    }
+    format!("{} · Connected", device_name)
+}
+
+fn broadcast_rfcomm_state(app: &AppHandle, snapshot: &NativeRfcommState) {
+    let _ = app.emit(RFCOMM_STATE_EVENT, snapshot);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tooltip = format_tray_tooltip(snapshot);
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
+
+/// Reads the OS-reported Bluetooth battery percentage (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5}, PID 2`)
+/// directly from Windows PnP SetupAPI for any Bluetooth Classic (HFP) or BLE GATT device matching `mac_hex`.
+#[cfg(target_os = "windows")]
+fn read_windows_bluetooth_battery(mac_str: &str) -> Option<u8> {
+    use std::ffi::c_void;
+    use std::mem;
+    use std::ptr;
+    use windows_sys::core::GUID;
+
+    #[repr(C)]
+    struct DevPropKey {
+        fmtid: GUID,
+        pid: u32,
+    }
+
+    #[repr(C)]
+    struct SpDevinfoData {
+        cb_size: u32,
+        class_guid: GUID,
+        dev_inst: u32,
+        reserved: usize,
+    }
+
+    #[link(name = "setupapi")]
+    extern "system" {
+        fn SetupDiGetClassDevsW(
+            class_guid: *const GUID,
+            enumerator: *const u16,
+            hwnd_parent: *mut c_void,
+            flags: u32,
+        ) -> isize;
+        fn SetupDiEnumDeviceInfo(
+            dev_info_set: isize,
+            member_index: u32,
+            dev_info_data: *mut SpDevinfoData,
+        ) -> i32;
+        fn SetupDiGetDeviceInstanceIdW(
+            dev_info_set: isize,
+            dev_info_data: *const SpDevinfoData,
+            device_instance_id: *mut u16,
+            device_instance_id_size: u32,
+            required_size: *mut u32,
+        ) -> i32;
+        fn SetupDiGetDevicePropertyW(
+            dev_info_set: isize,
+            dev_info_data: *const SpDevinfoData,
+            property_key: *const DevPropKey,
+            property_type: *mut u32,
+            property_buffer: *mut u8,
+            property_buffer_size: u32,
+            required_size: *mut u32,
+            flags: u32,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(dev_info_set: isize) -> i32;
+    }
+
+    const INVALID_HANDLE: isize = -1;
+    const DIGCF_PRESENT: u32 = 0x0000_0002;
+    const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
+    const DEVPROP_TYPE_BYTE: u32 = 3;
+    const DEVPROP_TYPE_UINT32: u32 = 7;
+
+    let clean_mac = mac_str
+        .replace(':', "")
+        .replace('-', "")
+        .to_ascii_uppercase();
+    if clean_mac.len() < 8 {
+        return None;
+    }
+
+    // DEVPKEY_Bluetooth_BatteryLevel = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, PID 2
+    let battery_key = DevPropKey {
+        fmtid: GUID {
+            data1: 0x104e_a319,
+            data2: 0x6ee2,
+            data3: 0x4701,
+            data4: [0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5],
+        },
+        pid: 2,
+    };
+
+    let enumerators: [&[u16]; 3] = [
+        &[
+            b'B' as u16,
+            b'T' as u16,
+            b'H' as u16,
+            b'E' as u16,
+            b'N' as u16,
+            b'U' as u16,
+            b'M' as u16,
+            0,
+        ],
+        &[
+            b'B' as u16,
+            b'T' as u16,
+            b'H' as u16,
+            b'L' as u16,
+            b'E' as u16,
+            0,
+        ],
+        &[
+            b'B' as u16,
+            b'T' as u16,
+            b'H' as u16,
+            b'L' as u16,
+            b'E' as u16,
+            b'D' as u16,
+            b'E' as u16,
+            b'V' as u16,
+            b'I' as u16,
+            b'C' as u16,
+            b'E' as u16,
+            0,
+        ],
+    ];
+
+    unsafe {
+        for enumerator in enumerators {
+            let hdev = SetupDiGetClassDevsW(
+                ptr::null(),
+                enumerator.as_ptr(),
+                ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_ALLCLASSES,
+            );
+            if hdev == INVALID_HANDLE || hdev == 0 {
+                continue;
+            }
+
+            let mut found_level: Option<u8> = None;
+            let mut index: u32 = 0;
+
+            loop {
+                let mut dev_info: SpDevinfoData = mem::zeroed();
+                dev_info.cb_size = mem::size_of::<SpDevinfoData>() as u32;
+                if SetupDiEnumDeviceInfo(hdev, index, &mut dev_info) == 0 {
+                    break;
+                }
+                index += 1;
+
+                let mut id_buf = [0u16; 512];
+                let mut req_id = 0u32;
+                if SetupDiGetDeviceInstanceIdW(
+                    hdev,
+                    &dev_info,
+                    id_buf.as_mut_ptr(),
+                    id_buf.len() as u32,
+                    &mut req_id,
+                ) == 0
+                {
+                    continue;
+                }
+
+                let id_len = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+                let inst_id = String::from_utf16_lossy(&id_buf[..id_len]).to_ascii_uppercase();
+                if !inst_id.contains(&clean_mac) {
+                    continue;
+                }
+
+                let mut prop_type = 0u32;
+                let mut prop_buf = [0u8; 8];
+                let mut req_size = 0u32;
+                if SetupDiGetDevicePropertyW(
+                    hdev,
+                    &dev_info,
+                    &battery_key,
+                    &mut prop_type,
+                    prop_buf.as_mut_ptr(),
+                    prop_buf.len() as u32,
+                    &mut req_size,
+                    0,
+                ) != 0
+                {
+                    if prop_type == DEVPROP_TYPE_BYTE && req_size >= 1 && prop_buf[0] <= 100 {
+                        found_level = Some(prop_buf[0]);
+                        break;
+                    } else if prop_type == DEVPROP_TYPE_UINT32 && req_size >= 4 {
+                        let val = u32::from_le_bytes([
+                            prop_buf[0],
+                            prop_buf[1],
+                            prop_buf[2],
+                            prop_buf[3],
+                        ]);
+                        if val <= 100 {
+                            found_level = Some(val as u8);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            SetupDiDestroyDeviceInfoList(hdev);
+            if found_level.is_some() {
+                return found_level;
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_windows_bluetooth_battery(_mac_str: &str) -> Option<u8> {
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -104,12 +607,19 @@ fn enumerate_windows_bluetooth() -> Vec<WindowsBluetoothDevice> {
                 raw_addr & 0xFF
             );
 
+            let is_connected = device_info.fConnected != 0;
             if !name.is_empty() {
+                let battery = if is_connected {
+                    read_windows_bluetooth_battery(&address)
+                } else {
+                    None
+                };
                 results.push(WindowsBluetoothDevice {
                     name,
                     address,
-                    connected: device_info.fConnected != 0,
+                    connected: is_connected,
                     remembered: device_info.fRemembered != 0,
+                    battery,
                 });
             }
 
@@ -141,13 +651,68 @@ fn close_windows_socket(sock: usize) {
 }
 
 #[cfg(target_os = "windows")]
+fn send_windows_rfcomm_raw(sock: usize, bytes: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinSock::{send, WSAGetLastError, SOCKET_ERROR};
+    let sent = unsafe { send(sock, bytes.as_ptr(), bytes.len() as i32, 0) };
+    if sent == SOCKET_ERROR {
+        let err = unsafe { WSAGetLastError() };
+        return Err(format!("RFCOMM send failed (WinSock error {})", err));
+    }
+    Ok(())
+}
+
+fn request_battery_query_now(manager: &RfcommManager, app: &AppHandle) {
+    let (sock_opt, frame, addr_opt) = {
+        let mut guard = manager.inner.lock().unwrap();
+        let seq = guard.tx_sequence;
+        guard.tx_sequence = guard.tx_sequence.wrapping_add(1);
+        let frame = build_nothing_packet(0xC007, &[], seq);
+        #[cfg(target_os = "windows")]
+        let sock_opt = guard.socket_handle;
+        #[cfg(not(target_os = "windows"))]
+        let sock_opt: Option<usize> = None;
+        (sock_opt, frame, guard.address.clone())
+    };
+
+    #[cfg(target_os = "windows")]
+    if let Some(sock) = sock_opt {
+        let _ = send_windows_rfcomm_raw(sock, &frame);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (sock_opt, frame);
+
+    // Also refresh Windows OS Bluetooth HFP/GATT battery fallback
+    if let Some(addr) = addr_opt {
+        if let Some(sys_pct) = read_windows_bluetooth_battery(&addr) {
+            let snapshot_opt = {
+                let mut guard = manager.inner.lock().unwrap();
+                if guard.battery.system_level != Some(sys_pct) {
+                    guard.battery.system_level = Some(sys_pct);
+                    if guard.battery.source.is_none() {
+                        guard.battery.source = Some("windows_bt".to_string());
+                    }
+                    Some(guard.snapshot())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snapshot_opt {
+                broadcast_rfcomm_state(app, &snap);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn connect_windows_rfcomm(
+    app: AppHandle,
     manager: RfcommManager,
     address_str: String,
     device_name: String,
 ) -> Result<String, String> {
     use std::mem;
     use std::thread;
+    use std::time::Duration;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::Bluetooth::SOCKADDR_BTH;
     use windows_sys::Win32::Networking::WinSock::{
@@ -162,14 +727,27 @@ fn connect_windows_rfcomm(
     let bt_addr = u64::from_str_radix(&clean_hex, 16)
         .map_err(|_| format!("Invalid Bluetooth address: {}", address_str))?;
 
-    // Close any previous socket before opening a fresh RFCOMM link
+    // Guard against concurrent duplicate connect attempts from main & tray-flyout
     {
         let mut guard = manager.inner.lock().unwrap();
+        if guard.connected && guard.address.as_deref() == Some(address_str.as_str()) {
+            return Ok(guard
+                .channel
+                .clone()
+                .unwrap_or_else(|| "Windows RFCOMM".to_string()));
+        }
+        if guard.connecting {
+            return Err("RFCOMM connection is already in progress.".to_string());
+        }
         if let Some(old_sock) = guard.socket_handle.take() {
             close_windows_socket(old_sock);
         }
         guard.connected = false;
-        guard.rx_queue.clear();
+        guard.connecting = true;
+        guard.battery = BatterySnapshot::default();
+        guard.anc_mode = None;
+        guard.anc_intensity = None;
+        guard.firmware = None;
         guard.last_error = None;
     }
 
@@ -177,6 +755,8 @@ fn connect_windows_rfcomm(
         let mut wsa_data: WSADATA = mem::zeroed();
         let wsa_res = WSAStartup(0x0202, &mut wsa_data);
         if wsa_res != 0 {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.connecting = false;
             return Err(format!("Windows Winsock init failed (code {})", wsa_res));
         }
 
@@ -205,7 +785,7 @@ fn connect_windows_rfcomm(
             (nothing_primary_uuid, 0, "Nothing RFCOMM UUID".to_string()),
             (nothing_alt_uuid, 0, "Nothing Alt RFCOMM UUID".to_string()),
         ];
-        for ch in [15u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        for ch in [15u32, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
             attempts.push((null_uuid, ch, format!("RFCOMM Channel {}", ch)));
         }
 
@@ -246,45 +826,152 @@ fn connect_windows_rfcomm(
                     "Could not open Bluetooth RFCOMM control channel to {} (WinSock error {}). Make sure the earbuds are out of the case and actively connected to Windows.",
                     device_name, last_wsa_err
                 );
-                let mut guard = manager.inner.lock().unwrap();
-                guard.last_error = Some(err_msg.clone());
+                let snapshot = {
+                    let mut guard = manager.inner.lock().unwrap();
+                    guard.connecting = false;
+                    guard.last_error = Some(err_msg.clone());
+                    guard.snapshot()
+                };
+                broadcast_rfcomm_state(&app, &snapshot);
                 return Err(err_msg);
             }
         };
 
-        {
+        // Pre-populate OS-reported Bluetooth battery immediately as instant fallback until RFCOMM per-bud frames arrive
+        let os_battery = read_windows_bluetooth_battery(&address_str);
+
+        let connected_snapshot = {
             let mut guard = manager.inner.lock().unwrap();
             guard.socket_handle = Some(sock);
             guard.connected = true;
-            guard.address = Some(address_str);
+            guard.connecting = false;
+            guard.address = Some(address_str.clone());
             guard.name = Some(device_name);
             guard.channel = Some(channel_label.clone());
             guard.last_error = None;
-        }
+            if let Some(pct) = os_battery {
+                guard.battery.system_level = Some(pct);
+                guard.battery.source = Some("windows_bt".to_string());
+            }
+            guard.snapshot()
+        };
+        broadcast_rfcomm_state(&app, &connected_snapshot);
 
-        // Spawn lightweight background reader thread for incoming battery / model / ANC frames
+        // 1. Lightweight background reader thread: owns frame reassembly & canonical telemetry state
         let reader_manager = manager.clone();
+        let reader_app = app.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 512];
+            let mut rx_buf: Vec<u8> = Vec::with_capacity(512);
+
             loop {
                 let n = recv(sock, buf.as_mut_ptr(), buf.len() as i32, 0);
                 if n <= 0 {
                     break;
                 }
-                let chunk = buf[..n as usize].to_vec();
-                let mut guard = reader_manager.inner.lock().unwrap();
-                if guard.rx_queue.len() > 64 {
-                    guard.rx_queue.pop_front();
+                rx_buf.extend_from_slice(&buf[..n as usize]);
+
+                let changed_snapshot = {
+                    let mut guard = reader_manager.inner.lock().unwrap();
+                    if drain_nothing_frames(&mut rx_buf, &mut guard) {
+                        Some(guard.snapshot())
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(snap) = changed_snapshot {
+                    broadcast_rfcomm_state(&reader_app, &snap);
                 }
-                guard.rx_queue.push_back(chunk);
             }
 
-            let mut guard = reader_manager.inner.lock().unwrap();
-            if guard.socket_handle == Some(sock) {
-                guard.socket_handle = None;
-                guard.connected = false;
+            let disconnect_snapshot = {
+                let mut guard = reader_manager.inner.lock().unwrap();
+                if guard.socket_handle == Some(sock) {
+                    guard.socket_handle = None;
+                    guard.connected = false;
+                    guard.connecting = false;
+                    guard.battery = BatterySnapshot::default();
+                    Some(guard.snapshot())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = disconnect_snapshot {
+                broadcast_rfcomm_state(&reader_app, &snap);
             }
             let _ = closesocket(sock);
+        });
+
+        // 2. Paced initial telemetry handshake + periodic low-overhead battery poll (every 20s)
+        let poller_manager = manager.clone();
+        let poller_app = app.clone();
+        let poller_addr = address_str;
+        thread::spawn(move || {
+            let send_cmd = |cmd_id: u16| -> bool {
+                let frame = {
+                    let mut guard = poller_manager.inner.lock().unwrap();
+                    if guard.socket_handle != Some(sock) || !guard.connected {
+                        return false;
+                    }
+                    let seq = guard.tx_sequence;
+                    guard.tx_sequence = guard.tx_sequence.wrapping_add(1);
+                    build_nothing_packet(cmd_id, &[], seq)
+                };
+                send_windows_rfcomm_raw(sock, &frame).is_ok()
+            };
+
+            // Give the RFCOMM link a brief moment to settle, then space queries so CMF/Nothing firmware replies cleanly
+            thread::sleep(Duration::from_millis(80));
+            if !send_cmd(0xC007) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(110));
+            let _ = send_cmd(0xC01E);
+            thread::sleep(Duration::from_millis(110));
+            let _ = send_cmd(0xC042);
+            thread::sleep(Duration::from_millis(300));
+            // Follow-up battery query in case buds were still finalizing RFCOMM session on the first packet
+            let _ = send_cmd(0xC007);
+
+            // Periodic battery poll every 20s (wakes in 1s chunks so thread exits immediately on disconnect)
+            let mut elapsed_secs = 0u32;
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                let still_active = {
+                    let guard = poller_manager.inner.lock().unwrap();
+                    guard.socket_handle == Some(sock) && guard.connected
+                };
+                if !still_active {
+                    break;
+                }
+
+                elapsed_secs += 1;
+                if elapsed_secs >= 20 {
+                    elapsed_secs = 0;
+                    if !send_cmd(0xC007) {
+                        break;
+                    }
+                    // Refresh OS Bluetooth battery fallback too
+                    if let Some(sys_pct) = read_windows_bluetooth_battery(&poller_addr) {
+                        let snap_opt = {
+                            let mut guard = poller_manager.inner.lock().unwrap();
+                            if guard.battery.system_level != Some(sys_pct) {
+                                guard.battery.system_level = Some(sys_pct);
+                                if !guard.battery.has_rfcomm_data() {
+                                    guard.battery.source = Some("windows_bt".to_string());
+                                }
+                                Some(guard.snapshot())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snap) = snap_opt {
+                            broadcast_rfcomm_state(&poller_app, &snap);
+                        }
+                    }
+                }
+            }
         });
 
         Ok(channel_label)
@@ -293,6 +980,7 @@ fn connect_windows_rfcomm(
 
 #[cfg(not(target_os = "windows"))]
 fn connect_windows_rfcomm(
+    _app: AppHandle,
     _manager: RfcommManager,
     _address_str: String,
     _device_name: String,
@@ -326,6 +1014,19 @@ fn toggle_flyout_window(app: &AppHandle) {
             position_tray_flyout(&flyout);
             let _ = flyout.show();
             let _ = flyout.set_focus();
+
+            // Immediately push latest canonical state & trigger a fresh battery query for the tray flyout
+            let manager = app.state::<RfcommManager>().inner().clone();
+            let snap = {
+                let guard = manager.inner.lock().unwrap();
+                guard.snapshot()
+            };
+            let _ = app.emit(RFCOMM_STATE_EVENT, &snap);
+
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                request_battery_query_now(&manager, &app_clone);
+            });
         }
     }
 }
@@ -348,45 +1049,50 @@ fn list_windows_bluetooth_devices() -> Vec<WindowsBluetoothDevice> {
 
 #[tauri::command]
 async fn rfcomm_connect(
+    app: AppHandle,
     state: State<'_, RfcommManager>,
     address: String,
     name: String,
 ) -> Result<String, String> {
     let mgr = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || connect_windows_rfcomm(mgr, address, name))
+    tauri::async_runtime::spawn_blocking(move || connect_windows_rfcomm(app, mgr, address, name))
         .await
         .map_err(|e| format!("Bluetooth task error: {}", e))?
 }
 
 #[tauri::command]
-fn rfcomm_disconnect(state: State<'_, RfcommManager>) {
-    let mut guard = state.inner.lock().unwrap();
-    #[cfg(target_os = "windows")]
-    if let Some(sock) = guard.socket_handle.take() {
-        close_windows_socket(sock);
-    }
-    guard.connected = false;
-    guard.address = None;
-    guard.name = None;
-    guard.channel = None;
-    guard.rx_queue.clear();
+fn rfcomm_disconnect(app: AppHandle, state: State<'_, RfcommManager>) {
+    let snapshot = {
+        let mut guard = state.inner.lock().unwrap();
+        #[cfg(target_os = "windows")]
+        if let Some(sock) = guard.socket_handle.take() {
+            close_windows_socket(sock);
+        }
+        guard.connected = false;
+        guard.connecting = false;
+        guard.address = None;
+        guard.name = None;
+        guard.channel = None;
+        guard.battery = BatterySnapshot::default();
+        guard.anc_mode = None;
+        guard.anc_intensity = None;
+        guard.firmware = None;
+        guard.snapshot()
+    };
+    broadcast_rfcomm_state(&app, &snapshot);
 }
 
 #[tauri::command]
 fn rfcomm_send(state: State<'_, RfcommManager>, bytes: Vec<u8>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Networking::WinSock::{send, WSAGetLastError, SOCKET_ERROR};
-        let guard = state.inner.lock().unwrap();
-        let sock = guard
-            .socket_handle
-            .ok_or_else(|| "RFCOMM socket is not connected.".to_string())?;
-        let sent = unsafe { send(sock, bytes.as_ptr(), bytes.len() as i32, 0) };
-        if sent == SOCKET_ERROR {
-            let err = unsafe { WSAGetLastError() };
-            return Err(format!("RFCOMM send failed (WinSock error {})", err));
-        }
-        Ok(())
+        let sock = {
+            let guard = state.inner.lock().unwrap();
+            guard
+                .socket_handle
+                .ok_or_else(|| "RFCOMM socket is not connected.".to_string())?
+        };
+        send_windows_rfcomm_raw(sock, &bytes)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -396,17 +1102,17 @@ fn rfcomm_send(state: State<'_, RfcommManager>, bytes: Vec<u8>) -> Result<(), St
 }
 
 #[tauri::command]
+fn rfcomm_refresh_battery(app: AppHandle, state: State<'_, RfcommManager>) {
+    let manager = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        request_battery_query_now(&manager, &app);
+    });
+}
+
+#[tauri::command]
 fn rfcomm_poll_state(state: State<'_, RfcommManager>) -> NativeRfcommState {
-    let mut guard = state.inner.lock().unwrap();
-    let rx_chunks: Vec<Vec<u8>> = guard.rx_queue.drain(..).collect();
-    NativeRfcommState {
-        connected: guard.connected,
-        address: guard.address.clone(),
-        name: guard.name.clone(),
-        channel: guard.channel.clone(),
-        rx_chunks,
-        last_error: guard.last_error.clone(),
-    }
+    let guard = state.inner.lock().unwrap();
+    guard.snapshot()
 }
 
 #[tauri::command]
@@ -447,6 +1153,7 @@ pub fn run() {
             rfcomm_connect,
             rfcomm_disconnect,
             rfcomm_send,
+            rfcomm_refresh_battery,
             rfcomm_poll_state,
             open_main_window,
             hide_main_window,
@@ -463,7 +1170,7 @@ pub fn run() {
                 MenuItem::with_id(app, "quit", "Quit Nothing X", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&quick_item, &open_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("Nothing X for Windows")

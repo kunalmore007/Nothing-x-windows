@@ -145,8 +145,7 @@ export class NothingRfcommBridge {
       this.nativeConnected = true;
       this.rxBuffer = [];
 
-      // Query firmware/model, battery, and ANC status immediately
-      await this.requestInitialTelemetry();
+      // Rust handles the paced RFCOMM battery/ANC/firmware handshake & periodic keep-alive automatically
       return { label: channelLabel };
     }
 
@@ -183,9 +182,12 @@ export class NothingRfcommBridge {
   }
 
   async requestInitialTelemetry(): Promise<void> {
-    await this.sendCommand(0xc042, []);
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     await this.sendCommand(0xc007, []);
+    await pause(90);
     await this.sendCommand(0xc01e, []);
+    await pause(90);
+    await this.sendCommand(0xc042, []);
   }
 
   async disconnect(): Promise<void> {
@@ -280,8 +282,8 @@ export class NothingRfcommBridge {
   }
 
   private handlePacket(cmdId: number, payload: number[]): void {
-    // Battery telemetry packets (0xC007 response, 0x4007, or 0xE001 unsolicited battery update)
-    if (cmdId === 0xc007 || cmdId === 0xe001 || cmdId === 0x4007) {
+    // Battery telemetry packets (0x4007 response, 0xC007, 0xE001 unsolicited battery update, 0x8007)
+    if (cmdId === 0xc007 || cmdId === 0xe001 || cmdId === 0x4007 || cmdId === 0x8007) {
       const update: Partial<BatteryState> = {};
       if (payload.length >= 3) {
         const count = payload[0];
@@ -292,21 +294,25 @@ export class NothingRfcommBridge {
           const rawVal = payload[offset + 1];
           const charging = (rawVal & 0x80) !== 0;
           const pct = rawVal & 0x7f;
-          if (pct <= 100) {
-            if (id === 0x02) {
+          if (rawVal !== 0xff && pct <= 100) {
+            if (id === 0x02 || id === 0x01) {
               update.left = pct;
               update.leftCharging = charging;
+              update.leftLive = true;
             } else if (id === 0x03) {
               update.right = pct;
               update.rightCharging = charging;
+              update.rightLive = true;
             } else if (id === 0x04) {
               update.case = pct;
               update.caseCharging = charging;
+              update.caseLive = true;
             }
           }
         }
       }
       if (Object.keys(update).length > 0) {
+        update.source = 'rfcomm';
         this.callbacks.onBatteryUpdate?.(update);
       }
       return;

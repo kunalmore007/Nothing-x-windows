@@ -43,6 +43,7 @@ interface TrayFlyoutProps {
   onToggleLiteMode: () => void;
   onConnectBluetooth: () => void;
   onScanWindowsBluetooth: () => void;
+  onRefreshBattery?: () => void;
   onClose: () => void;
 }
 
@@ -68,6 +69,7 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
   onToggleLiteMode,
   onConnectBluetooth,
   onScanWindowsBluetooth,
+  onRefreshBattery,
   onClose,
 }) => {
   if (!open && !standalone) return null;
@@ -77,7 +79,14 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
 
   const isDisconnected = connection.mode === 'disconnected' || !device || !state;
   const controlsReady = connection.mode === 'rfcomm' || connection.mode === 'demo';
-  const batteryLive = Boolean(connection.batteryLive || connection.mode === 'demo');
+  const isDemo = connection.mode === 'demo';
+  const hasPerBudBattery =
+    isDemo ||
+    Boolean(state?.battery.leftLive || state?.battery.rightLive || state?.battery.caseLive);
+  const systemBattery =
+    !isDemo && typeof state?.battery.systemLevel === 'number'
+      ? state.battery.systemLevel
+      : null;
 
   const quickPresets: EqPresetId[] = ['balanced', 'more_bass', 'more_treble', 'voice'];
   const intensities: AncIntensity[] = device?.capabilities.supportsAdaptiveAnc
@@ -176,6 +185,14 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
                   ·
                 </span>
                 <span>{device.codec.split(' ')[0]}</span>
+                {!controlsReady && systemBattery !== null && (
+                  <>
+                    <span aria-hidden="true" className="mx-1.5 text-zinc-600">
+                      ·
+                    </span>
+                    <span className="font-mono-tabular text-zinc-200">{systemBattery}%</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -224,51 +241,119 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
           ) : (
             <>
               {/* Compact Battery Strip */}
-              <div
-                className={`grid gap-2.5 py-3.5 border-b border-white/[0.08] ${
-                  device.capabilities.isOverEar ? 'grid-cols-1' : 'grid-cols-3'
-                }`}
-              >
+              <div className="py-3.5 border-b border-white/[0.08]">
                 {device.capabilities.isOverEar ? (
-                  <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-3 py-2">
-                    <span className="text-xs text-zinc-400">Battery</span>
-                    <span className="font-mono-tabular text-xs font-semibold text-white">
-                      {batteryLive ? `${state.battery.left}%` : '--'}
-                    </span>
-                  </div>
-                ) : (
-                  (
-                    [
-                      { label: 'L', val: state.battery.left, chg: state.battery.leftCharging },
-                      { label: 'R', val: state.battery.right, chg: state.battery.rightCharging },
-                      { label: 'Case', val: state.battery.case, chg: state.battery.caseCharging },
-                    ] as const
-                  ).map((item) => (
-                    <div
-                      key={item.label}
-                      className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-2 space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-zinc-400">{item.label}</span>
-                        <span className="inline-flex items-center gap-0.5 font-mono-tabular font-medium text-zinc-100">
-                          {batteryLive && item.chg && (
-                            <Zap className="h-2.5 w-2.5 text-amber-400" />
-                          )}
-                          {batteryLive ? `${item.val}%` : '--'}
-                        </span>
+                  (() => {
+                    const overEarLive = isDemo || Boolean(state.battery.leftLive) || systemBattery !== null;
+                    const overEarVal =
+                      isDemo || state.battery.leftLive
+                        ? state.battery.left
+                        : systemBattery ?? 0;
+                    return (
+                      <div className="space-y-1.5 rounded-lg border border-white/[0.06] bg-white/[0.03] px-3 py-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-zinc-400">Battery</span>
+                          <span className="inline-flex items-center gap-1 font-mono-tabular font-semibold text-white">
+                            {overEarLive && state.battery.leftCharging && (
+                              <Zap className="h-3 w-3 text-amber-400" />
+                            )}
+                            {overEarLive ? `${overEarVal}%` : '--'}
+                          </span>
+                        </div>
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className={`h-full rounded-full origin-left ${
+                              overEarVal <= 20 ? 'bg-[#D71921]' : 'bg-zinc-200'
+                            }`}
+                            style={{
+                              transform: `scaleX(${overEarLive ? overEarVal / 100 : 0})`,
+                            }}
+                          />
+                        </div>
                       </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                        <div
-                          className={`h-full rounded-full origin-left ${
-                            item.val <= 20 ? 'bg-[#D71921]' : 'bg-zinc-200'
-                          }`}
-                          style={{
-                            transform: `scaleX(${batteryLive ? item.val / 100 : 0})`,
-                          }}
-                        />
+                    );
+                  })()
+                ) : !hasPerBudBattery && systemBattery !== null ? (
+                  /* Windows OS Bluetooth HFP/GATT battery fallback until per-bud RFCOMM battery arrives */
+                  <div className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-3 py-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-zinc-400">Battery · Windows Bluetooth</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-tabular font-semibold text-zinc-100">
+                          {systemBattery}%
+                        </span>
+                        {onRefreshBattery && (
+                          <button
+                            type="button"
+                            onClick={onRefreshBattery}
+                            title="Refresh per-bud battery"
+                            aria-label="Refresh per-bud battery"
+                            className="text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
-                  ))
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                      <div
+                        className={`h-full rounded-full origin-left ${
+                          systemBattery <= 20 ? 'bg-[#D71921]' : 'bg-zinc-200'
+                        }`}
+                        style={{ transform: `scaleX(${systemBattery / 100})` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {(
+                      [
+                        {
+                          label: 'L',
+                          val: state.battery.left,
+                          chg: state.battery.leftCharging,
+                          live: isDemo || Boolean(state.battery.leftLive),
+                        },
+                        {
+                          label: 'R',
+                          val: state.battery.right,
+                          chg: state.battery.rightCharging,
+                          live: isDemo || Boolean(state.battery.rightLive),
+                        },
+                        {
+                          label: 'Case',
+                          val: state.battery.case,
+                          chg: state.battery.caseCharging,
+                          live: isDemo || Boolean(state.battery.caseLive),
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div
+                        key={item.label}
+                        className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-2 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-zinc-400">{item.label}</span>
+                          <span className="inline-flex items-center gap-0.5 font-mono-tabular font-medium text-zinc-100">
+                            {item.live && item.chg && (
+                              <Zap className="h-2.5 w-2.5 text-amber-400" />
+                            )}
+                            {item.live ? `${item.val}%` : '--'}
+                          </span>
+                        </div>
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className={`h-full rounded-full origin-left ${
+                              item.val <= 20 ? 'bg-[#D71921]' : 'bg-zinc-200'
+                            }`}
+                            style={{
+                              transform: `scaleX(${item.live ? item.val / 100 : 0})`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
 

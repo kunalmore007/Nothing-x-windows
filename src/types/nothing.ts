@@ -35,6 +35,11 @@ export interface BatteryState {
   leftCharging: boolean;
   rightCharging: boolean;
   caseCharging: boolean;
+  leftLive?: boolean;
+  rightLive?: boolean;
+  caseLive?: boolean;
+  systemLevel?: number | null;
+  source?: 'rfcomm' | 'windows_bt';
 }
 
 export interface CustomEqBands {

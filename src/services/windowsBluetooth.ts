@@ -5,6 +5,7 @@ export interface DetectedBluetoothDevice {
   name: string;
   address?: string;
   connected: boolean;
+  battery?: number | null;
   source: 'win32' | 'media_devices';
   spec: NothingDeviceSpec;
 }
@@ -14,9 +15,40 @@ interface RawWin32BluetoothDevice {
   address: string;
   connected: boolean;
   remembered: boolean;
+  battery?: number | null;
+}
+
+export interface NativeBatterySnapshot {
+  left: number | null;
+  right: number | null;
+  case: number | null;
+  left_charging: boolean;
+  right_charging: boolean;
+  case_charging: boolean;
+  system_level: number | null;
+  source: 'rfcomm' | 'windows_bt' | null;
+}
+
+export interface NativeRfcommSnapshot {
+  connected: boolean;
+  connecting: boolean;
+  address?: string | null;
+  name?: string | null;
+  channel?: string | null;
+  battery: NativeBatterySnapshot;
+  anc_mode?: string | null;
+  anc_intensity?: string | null;
+  firmware?: string | null;
+  last_error?: string | null;
+  rx_packet_count: number;
 }
 
 type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+type TauriUnlistenFn = () => void;
+type TauriListenFn = <T>(
+  event: string,
+  handler: (event: { payload: T }) => void
+) => Promise<TauriUnlistenFn>;
 
 function getTauriInvoke(): TauriInvokeFn | null {
   if (typeof window === 'undefined') return null;
@@ -25,6 +57,14 @@ function getTauriInvoke(): TauriInvokeFn | null {
     __TAURI_INTERNALS__?: { invoke?: TauriInvokeFn };
   };
   return w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke ?? null;
+}
+
+function getTauriListen(): TauriListenFn | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    __TAURI__?: { event?: { listen?: TauriListenFn } };
+  };
+  return w.__TAURI__?.event?.listen ?? null;
 }
 
 export function isRunningInWindowsDesktop(): boolean {
@@ -56,15 +96,6 @@ export async function quitNativeApp(): Promise<void> {
   if (invoke) await invoke('quit_app');
 }
 
-export interface NativeRfcommSnapshot {
-  connected: boolean;
-  address?: string | null;
-  name?: string | null;
-  channel?: string | null;
-  rx_chunks: number[][];
-  last_error?: string | null;
-}
-
 export async function nativeRfcommConnect(address: string, name: string): Promise<string> {
   const invoke = getTauriInvoke();
   if (!invoke) {
@@ -84,6 +115,11 @@ export async function nativeRfcommSend(bytes: Uint8Array): Promise<void> {
   await invoke('rfcomm_send', { bytes: Array.from(bytes) });
 }
 
+export async function nativeRfcommRefreshBattery(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('rfcomm_refresh_battery');
+}
+
 export async function nativeRfcommPollState(): Promise<NativeRfcommSnapshot | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;
@@ -91,27 +127,48 @@ export async function nativeRfcommPollState(): Promise<NativeRfcommSnapshot | nu
 }
 
 /**
+ * Subscribes to live RFCOMM telemetry broadcasts pushed from Rust to both `main` and `tray-flyout`.
+ */
+export async function subscribeNativeRfcommState(
+  onUpdate: (snapshot: NativeRfcommSnapshot) => void
+): Promise<() => void> {
+  const listen = getTauriListen();
+  if (!listen) return () => {};
+  try {
+    return await listen<NativeRfcommSnapshot>('rfcomm://state', (event) => {
+      if (event?.payload) {
+        onUpdate(event.payload);
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+/**
  * Queries connected Nothing / CMF audio devices on Windows via native Win32 Bluetooth APIs
  * (when running inside the Windows desktop app) or browser MediaDevices audio endpoints.
  */
 export async function detectConnectedNothingDevice(): Promise<DetectedBluetoothDevice | null> {
-  // 1. Primary: Native Windows Win32 Bluetooth API (instant, zero-bloat, exact connected flag)
+  // 1. Primary: Native Windows Win32 Bluetooth API (instant, zero-bloat, exact connected flag + OS battery)
   const invoke = getTauriInvoke();
   if (invoke) {
     try {
       const devices = await invoke<RawWin32BluetoothDevice[]>('list_windows_bluetooth_devices');
-      const connectedMatch = devices.find((d) => d.connected && matchNothingDevice(d.name) !== null);
+      const connectedMatch = devices.find(
+        (d) => d.connected && matchNothingDevice(d.name) !== null
+      );
       if (connectedMatch) {
         const spec = matchNothingDevice(connectedMatch.name)!;
         return {
           name: connectedMatch.name,
           address: connectedMatch.address,
           connected: true,
+          battery: connectedMatch.battery ?? null,
           source: 'win32',
           spec,
         };
       }
-      // If Win32 Bluetooth enumeration succeeded and no Nothing/CMF device is connected, return null
       return null;
     } catch {
       // Fall through to mediaDevices check if needed
@@ -127,7 +184,10 @@ export async function detectConnectedNothingDevice(): Promise<DetectedBluetoothD
         const spec = matchNothingDevice(dev.label);
         if (spec) {
           return {
-            name: dev.label.replace(/^(Headphones|Headset|Default|Communications)\s*-?\s*/i, '').trim() || spec.name,
+            name:
+              dev.label
+                .replace(/^(Headphones|Headset|Default|Communications)\s*-?\s*/i, '')
+                .trim() || spec.name,
             connected: true,
             source: 'media_devices',
             spec,

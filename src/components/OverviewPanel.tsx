@@ -138,43 +138,84 @@ export const OverviewPanel: React.FC<OverviewPanelProps> = ({
 
           <div
             className={`grid gap-5 rounded-xl p-5 ${surfaceClass} ${
-              device.capabilities.isOverEar ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1 sm:grid-cols-3'
+              device.capabilities.isOverEar
+                ? 'grid-cols-1 sm:grid-cols-2'
+                : !state.battery.leftLive &&
+                  !state.battery.rightLive &&
+                  !state.battery.caseLive &&
+                  typeof state.battery.systemLevel === 'number' &&
+                  !batteryLive
+                ? 'grid-cols-1'
+                : 'grid-cols-1 sm:grid-cols-3'
             }`}
           >
             {device.capabilities.isOverEar ? (
-              <>
+              (() => {
+                const overEarLive =
+                  batteryLive ||
+                  Boolean(state.battery.leftLive) ||
+                  typeof state.battery.systemLevel === 'number';
+                const overEarVal =
+                  state.battery.leftLive || (batteryLive && state.battery.source !== 'windows_bt')
+                    ? state.battery.left
+                    : state.battery.systemLevel ?? state.battery.left;
+                return (
+                  <>
+                    <BatteryRow
+                      label="Headphones"
+                      level={overEarVal}
+                      charging={state.battery.leftCharging}
+                      available={overEarLive}
+                    />
+                    <div className="flex flex-col justify-between">
+                      <span className="text-xs font-medium text-zinc-400">Estimated Playback</span>
+                      <span className="font-mono-tabular text-sm font-medium text-zinc-100">
+                        {overEarLive ? `${Math.round(overEarVal * 0.42)} hrs remaining` : '--'}
+                      </span>
+                    </div>
+                  </>
+                );
+              })()
+            ) : !state.battery.leftLive &&
+              !state.battery.rightLive &&
+              !state.battery.caseLive &&
+              typeof state.battery.systemLevel === 'number' &&
+              state.battery.source === 'windows_bt' ? (
+              <div className="sm:col-span-3">
                 <BatteryRow
-                  label="Headphones"
-                  level={state.battery.left}
-                  charging={state.battery.leftCharging}
-                  available={batteryLive}
+                  label="Earbuds Battery (Windows Bluetooth)"
+                  level={state.battery.systemLevel}
+                  available
                 />
-                <div className="flex flex-col justify-between">
-                  <span className="text-xs font-medium text-zinc-400">Estimated Playback</span>
-                  <span className="font-mono-tabular text-sm font-medium text-zinc-100">
-                    {batteryLive ? `${Math.round(state.battery.left * 0.42)} hrs remaining` : '--'}
-                  </span>
-                </div>
-              </>
+              </div>
             ) : (
               <>
                 <BatteryRow
                   label="Left Bud"
                   level={state.battery.left}
                   charging={state.battery.leftCharging}
-                  available={batteryLive}
+                  available={
+                    Boolean(state.battery.leftLive) ||
+                    (batteryLive && state.battery.source !== 'rfcomm' && state.battery.source !== 'windows_bt')
+                  }
                 />
                 <BatteryRow
                   label="Right Bud"
                   level={state.battery.right}
                   charging={state.battery.rightCharging}
-                  available={batteryLive}
+                  available={
+                    Boolean(state.battery.rightLive) ||
+                    (batteryLive && state.battery.source !== 'rfcomm' && state.battery.source !== 'windows_bt')
+                  }
                 />
                 <BatteryRow
                   label="Charging Case"
                   level={state.battery.case}
                   charging={state.battery.caseCharging}
-                  available={batteryLive}
+                  available={
+                    Boolean(state.battery.caseLive) ||
+                    (batteryLive && state.battery.source !== 'rfcomm' && state.battery.source !== 'windows_bt')
+                  }
                 />
               </>
             )}

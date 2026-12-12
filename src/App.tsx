@@ -29,13 +29,17 @@ import {
   hideNativeTrayFlyout,
   isRunningInWindowsDesktop,
   nativeRfcommPollState,
+  nativeRfcommRefreshBattery,
   openNativeMainWindow,
+  subscribeNativeRfcommState,
   toggleNativeTrayFlyout,
+  type NativeRfcommSnapshot,
 } from './services/windowsBluetooth';
 import type {
   AncIntensity,
   AncMode,
   AppPreferences,
+  BatteryState,
   ConnectionStatus,
   CustomEqBands,
   DeviceRuntimeState,
@@ -61,7 +65,7 @@ const DEFAULT_PREFERENCES: AppPreferences = {
   showBatteryInTray: true,
 };
 
-function loadInitialStates(): Record<string, DeviceRuntimeState> {
+function loadInitialStates(preserveLiveFlags = false): Record<string, DeviceRuntimeState> {
   const defaults: Record<string, DeviceRuntimeState> = {};
   for (const d of NOTHING_DEVICES) {
     defaults[d.id] = createInitialDeviceState(d);
@@ -72,10 +76,21 @@ function loadInitialStates(): Record<string, DeviceRuntimeState> {
     const parsed = JSON.parse(raw) as Record<string, Partial<DeviceRuntimeState>>;
     for (const d of NOTHING_DEVICES) {
       if (parsed[d.id]) {
+        const mergedBattery: BatteryState = {
+          ...defaults[d.id].battery,
+          ...(parsed[d.id]?.battery ?? {}),
+        };
+        if (!preserveLiveFlags) {
+          mergedBattery.leftLive = false;
+          mergedBattery.rightLive = false;
+          mergedBattery.caseLive = false;
+          mergedBattery.systemLevel = null;
+          mergedBattery.source = undefined;
+        }
         defaults[d.id] = {
           ...defaults[d.id],
           ...parsed[d.id],
-          battery: { ...defaults[d.id].battery, ...(parsed[d.id]?.battery ?? {}) },
+          battery: mergedBattery,
           customEq: { ...defaults[d.id].customEq, ...(parsed[d.id]?.customEq ?? {}) },
           gestures: {
             left: {
@@ -132,6 +147,8 @@ export default function App() {
 
   const connectionModeRef = useRef(connection.mode);
   connectionModeRef.current = connection.mode;
+  const activeDeviceIdRef = useRef(activeDeviceId);
+  activeDeviceIdRef.current = activeDeviceId;
 
   const activeDevice = useMemo(() => {
     if (!activeDeviceId) return null;
@@ -166,7 +183,7 @@ export default function App() {
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEYS.deviceStates) {
-        setDeviceStates(loadInitialStates());
+        setDeviceStates(loadInitialStates(true));
       } else if (e.key === STORAGE_KEYS.preferences) {
         setPreferences(loadPreferences());
       }
@@ -177,6 +194,113 @@ export default function App() {
 
   const autoLinkAttemptedAddrRef = useRef<string | null>(null);
 
+  // Apply canonical Rust RFCOMM telemetry snapshot (non-destructive, shared by both main & tray-flyout)
+  const applyNativeRfcommSnapshot = useCallback((snap: NativeRfcommSnapshot): boolean => {
+    if (connectionModeRef.current === 'demo') return false;
+    nothingBridge.setNativeConnected(snap.connected);
+
+    const hasRfcommBattery =
+      snap.battery.left !== null ||
+      snap.battery.right !== null ||
+      snap.battery.case !== null;
+    const hasSystemBattery = snap.battery.system_level !== null;
+    const hasAnyBattery = hasRfcommBattery || hasSystemBattery;
+
+    const matched = snap.name ? matchNothingDevice(snap.name) : null;
+    const targetId = matched?.id ?? activeDeviceIdRef.current;
+
+    if (snap.connected) {
+      if (matched) {
+        setActiveDeviceId(matched.id);
+      }
+
+      if (targetId && (hasAnyBattery || snap.anc_mode)) {
+        setDeviceStates((prevStates) => {
+          const spec = NOTHING_DEVICES.find((d) => d.id === targetId);
+          if (!spec) return prevStates;
+          const current = prevStates[targetId] ?? createInitialDeviceState(spec);
+
+          const nextBattery: BatteryState = {
+            ...current.battery,
+            left: snap.battery.left ?? current.battery.left,
+            right: snap.battery.right ?? current.battery.right,
+            case: snap.battery.case ?? current.battery.case,
+            leftCharging:
+              snap.battery.left !== null
+                ? snap.battery.left_charging
+                : current.battery.leftCharging,
+            rightCharging:
+              snap.battery.right !== null
+                ? snap.battery.right_charging
+                : current.battery.rightCharging,
+            caseCharging:
+              snap.battery.case !== null
+                ? snap.battery.case_charging
+                : current.battery.caseCharging,
+            leftLive: snap.battery.left !== null ? true : current.battery.leftLive,
+            rightLive: snap.battery.right !== null ? true : current.battery.rightLive,
+            caseLive: snap.battery.case !== null ? true : current.battery.caseLive,
+            systemLevel:
+              snap.battery.system_level !== null
+                ? snap.battery.system_level
+                : current.battery.systemLevel ?? null,
+            source: hasRfcommBattery
+              ? 'rfcomm'
+              : hasSystemBattery
+              ? 'windows_bt'
+              : current.battery.source,
+          };
+
+          const nextAncMode: AncMode =
+            snap.anc_mode === 'anc' || snap.anc_mode === 'transparency' || snap.anc_mode === 'off'
+              ? snap.anc_mode
+              : current.ancMode;
+          const nextAncIntensity: AncIntensity =
+            snap.anc_intensity === 'high' ||
+            snap.anc_intensity === 'mid' ||
+            snap.anc_intensity === 'low' ||
+            snap.anc_intensity === 'adaptive'
+              ? snap.anc_intensity
+              : current.ancIntensity;
+
+          return {
+            ...prevStates,
+            [targetId]: {
+              ...current,
+              battery: nextBattery,
+              ancMode: nextAncMode,
+              ancIntensity: nextAncIntensity,
+            },
+          };
+        });
+      }
+
+      setConnection((prev) => ({
+        ...prev,
+        mode: 'rfcomm',
+        connecting: snap.connecting,
+        scanning: false,
+        detectedName: snap.name ?? prev.detectedName,
+        detectedAddress: snap.address ?? prev.detectedAddress,
+        portLabel: snap.channel ?? prev.portLabel ?? 'Windows RFCOMM',
+        liveFirmware: snap.firmware ?? prev.liveFirmware,
+        batteryLive: hasAnyBattery || prev.batteryLive,
+        lastError: undefined,
+        lastSyncedAt: Date.now(),
+      }));
+      return true;
+    }
+
+    if (snap.last_error) {
+      setConnection((prev) => ({
+        ...prev,
+        connecting: snap.connecting,
+        lastError: snap.last_error ?? prev.lastError,
+      }));
+    }
+    return false;
+  }, []);
+
   // Automatic Windows Bluetooth detection + shared native RFCOMM state polling
   const scanWindowsBluetooth = useCallback(
     async (manual = false) => {
@@ -185,41 +309,41 @@ export default function App() {
         setConnection((prev) => ({ ...prev, scanning: true, lastError: undefined }));
       }
 
-      // 1. Check shared native Windows RFCOMM socket state first (shared between main & tray-flyout!)
+      // 1. Check canonical Rust RFCOMM telemetry snapshot first (non-destructive across main & tray-flyout)
+      let nativeConnecting = false;
       if (isNativeDesktop) {
         const snap = await nativeRfcommPollState();
         if (snap) {
-          nothingBridge.setNativeConnected(snap.connected);
-          if (snap.rx_chunks.length > 0) {
-            for (const chunk of snap.rx_chunks) {
-              nothingBridge.feedIncomingBytes(chunk);
-            }
-          }
-          if (snap.connected) {
-            const matched = snap.name ? matchNothingDevice(snap.name) : null;
-            if (matched) {
-              setActiveDeviceId(matched.id);
-            }
-            setConnection((prev) => ({
-              ...prev,
-              mode: 'rfcomm',
-              connecting: false,
-              scanning: false,
-              detectedName: snap.name ?? prev.detectedName,
-              detectedAddress: snap.address ?? prev.detectedAddress,
-              portLabel: snap.channel ?? prev.portLabel ?? 'Windows RFCOMM',
-              lastError: undefined,
-            }));
+          nativeConnecting = snap.connecting;
+          if (applyNativeRfcommSnapshot(snap)) {
             return;
           }
         }
       }
 
-      // 2. Check Windows Bluetooth connected devices (Win32 API / MediaDevices fallback)
+      // 2. Check Windows Bluetooth connected devices (Win32 API + OS PnP battery fallback)
       const detected = await detectConnectedNothingDevice();
 
       if (detected) {
         setActiveDeviceId(detected.spec.id);
+
+        if (typeof detected.battery === 'number') {
+          setDeviceStates((prevStates) => {
+            const current = prevStates[detected.spec.id] ?? createInitialDeviceState(detected.spec);
+            return {
+              ...prevStates,
+              [detected.spec.id]: {
+                ...current,
+                battery: {
+                  ...current.battery,
+                  systemLevel: detected.battery,
+                  source: current.battery.source ?? 'windows_bt',
+                },
+              },
+            };
+          });
+        }
+
         setConnection((prev) => {
           if (prev.mode === 'demo') return prev;
           if (prev.mode === 'rfcomm' && nothingBridge.isConnected) {
@@ -228,23 +352,26 @@ export default function App() {
               scanning: false,
               detectedName: detected.name,
               detectedAddress: detected.address,
+              batteryLive: prev.batteryLive || typeof detected.battery === 'number',
             };
           }
           return {
             ...prev,
             mode: 'bluetooth_audio',
+            connecting: nativeConnecting || prev.connecting,
             scanning: false,
             detectedName: detected.name,
             detectedAddress: detected.address,
+            batteryLive: prev.batteryLive || typeof detected.battery === 'number',
             lastError: manual ? undefined : prev.lastError,
           };
         });
 
-        // Auto-link native Windows RFCOMM socket once automatically when buds appear
+        // Auto-link native Windows RFCOMM socket once automatically (safe in both main & tray-flyout thanks to Rust mutex guard)
         if (
           isNativeDesktop &&
-          !isStandaloneTray &&
           detected.address &&
+          !nativeConnecting &&
           autoLinkAttemptedAddrRef.current !== detected.address &&
           !nothingBridge.isConnected
         ) {
@@ -263,14 +390,21 @@ export default function App() {
               lastError: undefined,
               lastSyncedAt: Date.now(),
             }));
+            const freshSnap = await nativeRfcommPollState();
+            if (freshSnap) applyNativeRfcommSnapshot(freshSnap);
           } catch (err) {
             const message =
               err instanceof Error ? err.message : 'Native RFCOMM auto-link failed.';
-            setConnection((prev) => ({
-              ...prev,
-              connecting: false,
-              lastError: message,
-            }));
+            // If another window (main vs tray) was already connecting, poll its resulting state cleanly
+            if (message.includes('already in progress')) {
+              setConnection((prev) => ({ ...prev, connecting: false }));
+            } else {
+              setConnection((prev) => ({
+                ...prev,
+                connecting: false,
+                lastError: message,
+              }));
+            }
           }
         }
       } else {
@@ -292,10 +426,33 @@ export default function App() {
         });
       }
     },
-    [isNativeDesktop, isStandaloneTray]
+    [isNativeDesktop, applyNativeRfcommSnapshot]
   );
 
-  // Poll cleanly when visible + listen for Windows audio devicechange
+  // Subscribe to instant Rust RFCOMM telemetry push events across both main & tray-flyout windows
+  useEffect(() => {
+    if (!isNativeDesktop) return;
+    let unlisten: (() => void) | null = null;
+    let active = true;
+
+    void subscribeNativeRfcommState((snap) => {
+      if (!active) return;
+      applyNativeRfcommSnapshot(snap);
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [isNativeDesktop, applyNativeRfcommSnapshot]);
+
+  // Poll cleanly when visible + refresh battery immediately whenever window/tray regains focus
   useEffect(() => {
     void scanWindowsBluetooth(false);
 
@@ -311,14 +468,28 @@ export default function App() {
 
     const onWindowFocus = () => {
       void scanWindowsBluetooth(false);
+      if (isNativeDesktop && nothingBridge.isConnected) {
+        void nativeRfcommRefreshBattery();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void scanWindowsBluetooth(false);
+        if (isNativeDesktop && nothingBridge.isConnected) {
+          void nativeRfcommRefreshBattery();
+        }
+      }
     };
 
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
     window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.clearInterval(interval);
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
       window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [scanWindowsBluetooth, isNativeDesktop]);
 
@@ -576,6 +747,11 @@ export default function App() {
         lastError: undefined,
         lastSyncedAt: Date.now(),
       }));
+
+      if (isNativeDesktop) {
+        const snap = await nativeRfcommPollState();
+        if (snap) applyNativeRfcommSnapshot(snap);
+      }
     } catch (err) {
       const message =
         err instanceof Error
@@ -589,7 +765,7 @@ export default function App() {
         lastError: message,
       }));
     }
-  }, []);
+  }, [isNativeDesktop, applyNativeRfcommSnapshot]);
 
   const handleDisconnectBluetooth = useCallback(async () => {
     audioFeedback.stopLocatorChirp();
@@ -743,6 +919,7 @@ export default function App() {
         }
         onConnectBluetooth={handleConnectBluetooth}
         onScanWindowsBluetooth={() => void scanWindowsBluetooth(true)}
+        onRefreshBattery={() => void nativeRfcommRefreshBattery()}
         onClose={() => void hideNativeTrayFlyout()}
       />
     );
