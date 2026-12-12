@@ -1,0 +1,8 @@
+{
+  "name": "Nothing X for Windows",
+  "description": "Lightweight dark-mode Windows companion app for Nothing and CMF audio devices with glossy translucent surfaces, Bluetooth RFCOMM controls, EQ, ANC, gestures, and system tray quick controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

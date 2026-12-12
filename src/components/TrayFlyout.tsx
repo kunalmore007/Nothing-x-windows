@@ -1,0 +1,382 @@
+import React from 'react';
+import {
+  Bluetooth,
+  Maximize2,
+  Minimize2,
+  Volume2,
+  VolumeX,
+  Waves,
+  Zap,
+} from 'lucide-react';
+import { EQ_PRESETS, NOTHING_DEVICES } from '../data/devices';
+import type {
+  AncIntensity,
+  AncMode,
+  AppPreferences,
+  ConnectionStatus,
+  DeviceRuntimeState,
+  EqPresetId,
+  NothingDeviceSpec,
+} from '../types/nothing';
+import { DeviceVisual } from './DeviceVisual';
+
+interface TrayFlyoutProps {
+  open: boolean;
+  windowOpen: boolean;
+  device: NothingDeviceSpec;
+  state: DeviceRuntimeState;
+  preferences: AppPreferences;
+  connection: ConnectionStatus;
+  ringingSide: 'left' | 'right' | 'both' | null;
+  onSelectDevice: (deviceId: string) => void;
+  onSetAncMode: (mode: AncMode) => void;
+  onSetAncIntensity: (intensity: AncIntensity) => void;
+  onSelectEqPreset: (preset: EqPresetId) => void;
+  onToggleBassEnhance: (val: boolean) => void;
+  onToggleLowLatency: (val: boolean) => void;
+  onToggleInEar: (val: boolean) => void;
+  onToggleSpatial: (val: boolean) => void;
+  onToggleRing: () => void;
+  onToggleWindow: () => void;
+  onToggleLiteMode: () => void;
+  onConnectBluetooth: () => void;
+  onClose: () => void;
+}
+
+export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
+  open,
+  windowOpen,
+  device,
+  state,
+  preferences,
+  connection,
+  ringingSide,
+  onSelectDevice,
+  onSetAncMode,
+  onSetAncIntensity,
+  onSelectEqPreset,
+  onToggleBassEnhance,
+  onToggleLowLatency,
+  onToggleInEar,
+  onToggleSpatial,
+  onToggleRing,
+  onToggleWindow,
+  onToggleLiteMode,
+  onConnectBluetooth,
+  onClose,
+}) => {
+  if (!open) return null;
+
+  const flyoutClass =
+    preferences.graphicsMode === 'acrylic' ? 'nx-flyout-acrylic' : 'nx-flyout-lite';
+
+  const quickPresets: EqPresetId[] = ['balanced', 'more_bass', 'more_treble', 'voice'];
+  const intensities: AncIntensity[] = device.capabilities.supportsAdaptiveAnc
+    ? ['high', 'mid', 'low', 'adaptive']
+    : ['high', 'mid', 'low'];
+
+  return (
+    <div
+      role="dialog"
+      aria-label="Nothing X Tray Quick Controls"
+      className={`fixed bottom-16 right-4 z-50 w-[348px] max-w-[calc(100vw-2rem)] rounded-2xl p-4 text-zinc-100 transition-opacity duration-150 ${flyoutClass}`}
+    >
+      {/* Flyout Header: Device Visual + Switcher */}
+      <div className="flex items-center gap-3 pb-3.5 border-b border-white/[0.08]">
+        <DeviceVisual
+          device={device}
+          ancMode={state.ancMode}
+          graphicsMode={preferences.graphicsMode}
+          accentTone={preferences.accentTone}
+          size="sm"
+        />
+
+        <div className="min-w-0 flex-1 space-y-1">
+          <select
+            aria-label="Select Nothing audio device from tray"
+            value={device.id}
+            onChange={(e) => onSelectDevice(e.target.value)}
+            className="w-full truncate bg-transparent text-sm font-semibold text-white focus:outline-none cursor-pointer"
+          >
+            {NOTHING_DEVICES.map((d) => (
+              <option key={d.id} value={d.id} className="bg-[#12141A] text-zinc-100">
+                {d.name}
+              </option>
+            ))}
+          </select>
+          <div className="text-xs text-zinc-400">
+            {connection.transport === 'rfcomm' && connection.connected
+              ? 'Bluetooth RFCOMM'
+              : 'Interactive Preview'}
+            <span aria-hidden="true" className="mx-1.5 text-zinc-600">
+              ·
+            </span>
+            <span>{device.codec.split(' ')[0]}</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onConnectBluetooth}
+          title="Connect via Windows Bluetooth RFCOMM"
+          aria-label="Connect via Windows Bluetooth RFCOMM"
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+            connection.transport === 'rfcomm' && connection.connected
+              ? 'border-[#D71921]/60 bg-[#D71921]/15 text-[#D71921]'
+              : 'border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
+          }`}
+        >
+          <Bluetooth className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Compact Battery Strip */}
+      <div
+        className={`grid gap-2.5 py-3.5 border-b border-white/[0.08] ${
+          device.capabilities.isOverEar ? 'grid-cols-1' : 'grid-cols-3'
+        }`}
+      >
+        {device.capabilities.isOverEar ? (
+          <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-3 py-2">
+            <span className="text-xs text-zinc-400">Battery</span>
+            <span className="font-mono-tabular text-xs font-semibold text-white">
+              {state.battery.left}%
+            </span>
+          </div>
+        ) : (
+          (
+            [
+              { label: 'L', val: state.battery.left, chg: state.battery.leftCharging },
+              { label: 'R', val: state.battery.right, chg: state.battery.rightCharging },
+              { label: 'Case', val: state.battery.case, chg: state.battery.caseCharging },
+            ] as const
+          ).map((item) => (
+            <div
+              key={item.label}
+              className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-2 space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-zinc-400">{item.label}</span>
+                <span className="inline-flex items-center gap-0.5 font-mono-tabular font-medium text-zinc-100">
+                  {item.chg && <Zap className="h-2.5 w-2.5 text-amber-400" />}
+                  {item.val}%
+                </span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                <div
+                  className={`h-full rounded-full origin-left ${
+                    item.val <= 20 ? 'bg-[#D71921]' : 'bg-zinc-200'
+                  }`}
+                  style={{ transform: `scaleX(${item.val / 100})` }}
+                />
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Noise Control Quick Selector */}
+      <div className="space-y-2.5 py-3.5 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium text-zinc-300">Noise Control</span>
+          <span className="text-zinc-400 capitalize">
+            {state.ancMode === 'anc' ? `ANC · ${state.ancIntensity}` : state.ancMode}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5">
+          {(
+            [
+              { id: 'anc', label: 'ANC', icon: <Waves className="h-3.5 w-3.5" /> },
+              { id: 'transparency', label: 'Aware', icon: <Volume2 className="h-3.5 w-3.5" /> },
+              { id: 'off', label: 'Off', icon: <VolumeX className="h-3.5 w-3.5" /> },
+            ] as const
+          ).map((m) => {
+            const active = state.ancMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onSetAncMode(m.id)}
+                className={`flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? m.id === 'anc'
+                      ? 'border-[#D71921]/65 bg-[#D71921]/20 text-white'
+                      : 'border-white/25 bg-white/[0.12] text-white'
+                    : 'border-white/[0.07] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                }`}
+              >
+                {m.icon}
+                <span>{m.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {state.ancMode === 'anc' && (
+          <div className="flex items-center gap-1 rounded-lg bg-white/[0.03] p-1">
+            {intensities.map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => onSetAncIntensity(lvl)}
+                className={`flex-1 rounded-md py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
+                  state.ancIntensity === lvl
+                    ? 'bg-white/[0.14] text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Quick EQ Presets */}
+      <div className="space-y-2 py-3.5 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium text-zinc-300">Equalizer</span>
+          <span className="text-zinc-400">{EQ_PRESETS[state.eqPreset].label}</span>
+        </div>
+        <div className="grid grid-cols-4 gap-1">
+          {quickPresets.map((id) => {
+            const active = state.eqPreset === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onSelectEqPreset(id)}
+                className={`rounded-md py-1.5 text-[11px] font-medium transition-colors cursor-pointer truncate px-1 ${
+                  active
+                    ? 'bg-white/[0.14] text-white'
+                    : 'bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-200'
+                }`}
+              >
+                {id === 'more_bass'
+                  ? 'Bass'
+                  : id === 'more_treble'
+                  ? 'Treble'
+                  : EQ_PRESETS[id].label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Instant Feature Grid */}
+      <div className="grid grid-cols-2 gap-1.5 py-3.5 border-b border-white/[0.08]">
+        <button
+          type="button"
+          onClick={() => onToggleLowLatency(!state.lowLatency)}
+          className={`flex min-h-[38px] items-center justify-between rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer ${
+            state.lowLatency
+              ? 'border-white/25 bg-white/[0.11] text-white'
+              : 'border-white/[0.06] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06]'
+          }`}
+        >
+          <span>Low Latency</span>
+          <span className="font-mono-tabular text-[11px]">
+            {state.lowLatency ? 'On' : 'Off'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onToggleInEar(!state.inEarDetection)}
+          className={`flex min-h-[38px] items-center justify-between rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer ${
+            state.inEarDetection
+              ? 'border-white/25 bg-white/[0.11] text-white'
+              : 'border-white/[0.06] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06]'
+          }`}
+        >
+          <span>In-Ear</span>
+          <span className="font-mono-tabular text-[11px]">
+            {state.inEarDetection ? 'On' : 'Off'}
+          </span>
+        </button>
+
+        {device.capabilities.supportsBassEnhance ? (
+          <button
+            type="button"
+            onClick={() => onToggleBassEnhance(!state.bassEnhance)}
+            className={`flex min-h-[38px] items-center justify-between rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer ${
+              state.bassEnhance
+                ? 'border-[#D71921]/55 bg-[#D71921]/18 text-white'
+                : 'border-white/[0.06] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06]'
+            }`}
+          >
+            <span>Bass Boost</span>
+            <span className="font-mono-tabular text-[11px]">
+              {state.bassEnhance ? `L${state.bassEnhanceLevel}` : 'Off'}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onToggleSpatial(!state.spatialAudio)}
+            disabled={!device.capabilities.supportsSpatialAudio}
+            className={`flex min-h-[38px] items-center justify-between rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+              state.spatialAudio
+                ? 'border-white/25 bg-white/[0.11] text-white'
+                : 'border-white/[0.06] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06]'
+            }`}
+          >
+            <span>Spatial</span>
+            <span className="font-mono-tabular text-[11px]">
+              {state.spatialAudio ? 'On' : 'Off'}
+            </span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleRing}
+          className={`flex min-h-[38px] items-center justify-between rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer ${
+            ringingSide
+              ? 'border-[#D71921]/75 bg-[#D71921] text-white'
+              : 'border-white/[0.06] bg-white/[0.025] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+          }`}
+        >
+          <span>Find Buds</span>
+          <span className="font-mono-tabular text-[11px]">
+            {ringingSide ? 'Stop' : 'Ring'}
+          </span>
+        </button>
+      </div>
+
+      {/* Footer Actions */}
+      <div className="flex items-center justify-between gap-2 pt-3">
+        <button
+          type="button"
+          onClick={() => {
+            onToggleWindow();
+            if (!windowOpen) onClose();
+          }}
+          className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white hover:bg-white/[0.14] transition-colors cursor-pointer whitespace-nowrap"
+        >
+          {windowOpen ? (
+            <>
+              <Minimize2 className="h-3.5 w-3.5" />
+              <span>Minimize Window</span>
+            </>
+          ) : (
+            <>
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>Open Full Window</span>
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleLiteMode}
+          className="min-h-[36px] rounded-lg border border-white/[0.08] px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+          title="Toggle Low-RAM Lite graphics mode"
+        >
+          {preferences.graphicsMode === 'lite' ? 'Lite: On' : 'Acrylic'}
+        </button>
+      </div>
+    </div>
+  );
+};

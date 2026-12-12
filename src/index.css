@@ -1,0 +1,146 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --nx-accent: #d71921;
+    --nx-accent-glow: rgba(215, 25, 33, 0.22);
+    --nx-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    letter-spacing: 0.008em;
+    color-scheme: dark;
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Windows 11 Glossy Acrylic Translucent Surfaces */
+.nx-window-acrylic {
+  background: linear-gradient(
+    165deg,
+    rgba(24, 26, 32, 0.84) 0%,
+    rgba(13, 15, 19, 0.88) 55%,
+    rgba(10, 11, 15, 0.92) 100%
+  );
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 24px 64px -16px rgba(0, 0, 0, 0.72),
+    0 4px 16px -4px rgba(0, 0, 0, 0.45);
+}
+
+.nx-flyout-acrylic {
+  background: linear-gradient(
+    165deg,
+    rgba(26, 28, 35, 0.9) 0%,
+    rgba(14, 16, 21, 0.94) 100%
+  );
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 20px 50px -10px rgba(0, 0, 0, 0.78);
+}
+
+/* Ultra-Low RAM / Low-End GPU Lite Mode (zero backdrop-filter passes) */
+.nx-window-lite {
+  background: #101216;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.7);
+}
+
+.nx-flyout-lite {
+  background: #13161c;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 16px 36px -8px rgba(0, 0, 0, 0.8);
+}
+
+.nx-surface {
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+.nx-surface-lite {
+  background: #161920;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+}
+
+/* Subtle glossy specular slider */
+input[type="range"].nx-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].nx-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.13);
+}
+
+input[type="range"].nx-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 9999px;
+  background: #f4f4f5;
+  border: 2px solid #0e1014;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 140ms var(--nx-ease), background-color 140ms var(--nx-ease);
+}
+
+input[type="range"].nx-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+  background: #ffffff;
+}
+
+input[type="range"].nx-slider:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--nx-accent);
+  outline-offset: 2px;
+}
+
+/* Subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
