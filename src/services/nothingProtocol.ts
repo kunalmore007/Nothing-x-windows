@@ -7,11 +7,17 @@ import type {
   EqPresetId,
   NothingDeviceSpec,
 } from '../types/nothing';
+import {
+  isRunningInWindowsDesktop,
+  nativeRfcommConnect,
+  nativeRfcommDisconnect,
+  nativeRfcommSend,
+} from './windowsBluetooth';
 
-// Authentic Nothing / CMF Bluetooth RFCOMM Serial Port Profile UUIDs (used by ear-web & nothing-x-mac)
+// Authentic Nothing / CMF Bluetooth RFCOMM Serial Port Profile UUIDs
 export const NOTHING_RFCOMM_UUIDS = [
-  '91c10d9c-aaef-42bd-b6d6-8a648c19213d',
   'aeac4a03-dff5-498f-843a-34487cf133eb',
+  '91c10d9c-aaef-42bd-b6d6-8a648c19213d',
 ];
 
 interface SerialPortLike {
@@ -21,7 +27,6 @@ interface SerialPortLike {
   writable: WritableStream<Uint8Array> | null;
   addEventListener?: (type: string, listener: () => void) => void;
   removeEventListener?: (type: string, listener: () => void) => void;
-  getInfo?: () => { bluetoothServiceClassId?: string; usbVendorId?: number };
 }
 
 interface NavigatorWithSerial extends Navigator {
@@ -89,13 +94,17 @@ export function buildNothingPacket(
 }
 
 export function isWebSerialSupported(): boolean {
-  return typeof navigator !== 'undefined' && 'serial' in navigator;
+  return (
+    isRunningInWindowsDesktop() ||
+    (typeof navigator !== 'undefined' && 'serial' in navigator)
+  );
 }
 
 export class NothingRfcommBridge {
   private port: SerialPortLike | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private nativeConnected = false;
   private callbacks: RfcommCallbacks = {};
   private sequence = 1;
   private rxBuffer: number[] = [];
@@ -103,18 +112,49 @@ export class NothingRfcommBridge {
   private boundDisconnectHandler: (() => void) | null = null;
 
   get isConnected(): boolean {
-    return this.port !== null && this.writer !== null;
+    return this.nativeConnected || (this.port !== null && this.writer !== null);
+  }
+
+  setNativeConnected(connected: boolean): void {
+    this.nativeConnected = connected;
   }
 
   setCallbacks(callbacks: RfcommCallbacks): void {
     this.callbacks = callbacks;
   }
 
-  async connect(): Promise<{ label: string }> {
+  feedIncomingBytes(bytes: Uint8Array | number[]): void {
+    for (let i = 0; i < bytes.length; i++) {
+      this.rxBuffer.push(bytes[i]);
+    }
+    this.drainFrames();
+  }
+
+  async connect(targetAddress?: string, targetName?: string): Promise<{ label: string }> {
+    // 1. Native Windows Desktop App: direct Win32 Winsock2 Bluetooth RFCOMM socket (zero browser popup)
+    if (isRunningInWindowsDesktop()) {
+      if (!targetAddress) {
+        throw new Error(
+          'No connected Nothing or CMF Bluetooth device found on Windows. Connect your earbuds in Windows Bluetooth settings first.'
+        );
+      }
+      const channelLabel = await nativeRfcommConnect(
+        targetAddress,
+        targetName || 'Nothing Audio'
+      );
+      this.nativeConnected = true;
+      this.rxBuffer = [];
+
+      // Query firmware/model, battery, and ANC status immediately
+      await this.requestInitialTelemetry();
+      return { label: channelLabel };
+    }
+
+    // 2. Browser mode (Chrome / Edge): Web Serial Bluetooth RFCOMM
     const nav = navigator as NavigatorWithSerial;
     if (!nav.serial) {
       throw new Error(
-        'Web Serial Bluetooth is unavailable in this environment. Make sure your Nothing or CMF earbuds are paired in Windows Bluetooth settings.'
+        'Web Serial Bluetooth is unavailable in this browser. Use the Windows app or Chrome/Edge on Windows 10/11.'
       );
     }
 
@@ -138,16 +178,26 @@ export class NothingRfcommBridge {
       void this.startReadLoop(port.readable);
     }
 
-    // Request device model/firmware, battery, and ANC status immediately upon connecting
+    await this.requestInitialTelemetry();
+    return { label: 'Bluetooth RFCOMM (Web Serial)' };
+  }
+
+  async requestInitialTelemetry(): Promise<void> {
     await this.sendCommand(0xc042, []);
     await this.sendCommand(0xc007, []);
     await this.sendCommand(0xc01e, []);
-
-    return { label: 'Bluetooth RFCOMM (Windows)' };
   }
 
   async disconnect(): Promise<void> {
     this.reading = false;
+    if (this.nativeConnected || isRunningInWindowsDesktop()) {
+      this.nativeConnected = false;
+      try {
+        await nativeRfcommDisconnect();
+      } catch {
+        // ignore
+      }
+    }
     try {
       if (this.port && this.boundDisconnectHandler) {
         this.port.removeEventListener?.('disconnect', this.boundDisconnectHandler);
@@ -197,10 +247,7 @@ export class NothingRfcommBridge {
         const { value, done } = await this.reader.read();
         if (done) break;
         if (value && value.length > 0) {
-          for (let i = 0; i < value.length; i++) {
-            this.rxBuffer.push(value[i]);
-          }
-          this.drainFrames();
+          this.feedIncomingBytes(value);
         }
       }
     } catch {
@@ -216,7 +263,6 @@ export class NothingRfcommBridge {
 
   private drainFrames(): void {
     while (this.rxBuffer.length >= 10) {
-      // Align to magic header 0x55 0x60
       if (this.rxBuffer[0] !== 0x55 || this.rxBuffer[1] !== 0x60) {
         this.rxBuffer.shift();
         continue;
@@ -224,7 +270,7 @@ export class NothingRfcommBridge {
       const payloadLen = this.rxBuffer[5];
       const totalLen = 8 + payloadLen + 2;
       if (this.rxBuffer.length < totalLen) {
-        return; // wait for remaining bytes
+        return;
       }
       const frame = this.rxBuffer.splice(0, totalLen);
       const cmdId = frame[3] | (frame[4] << 8);
@@ -234,10 +280,9 @@ export class NothingRfcommBridge {
   }
 
   private handlePacket(cmdId: number, payload: number[]): void {
-    // Battery telemetry packets (0xC007 response or 0xE001 unsolicited battery update)
+    // Battery telemetry packets (0xC007 response, 0x4007, or 0xE001 unsolicited battery update)
     if (cmdId === 0xc007 || cmdId === 0xe001 || cmdId === 0x4007) {
       const update: Partial<BatteryState> = {};
-      // Format: [count, id1, val1, id2, val2, ...] where id 0x02=left, 0x03=right, 0x04=case
       if (payload.length >= 3) {
         const count = payload[0];
         for (let i = 0; i < count; i++) {
@@ -267,7 +312,7 @@ export class NothingRfcommBridge {
       return;
     }
 
-    // Firmware / Model ASCII string packets (0xC042 / 0xC006)
+    // Firmware / Model ASCII string packets (0xC042 / 0x4042 / 0xC006)
     if (cmdId === 0xc042 || cmdId === 0x4042 || cmdId === 0xc006) {
       const ascii = String.fromCharCode(...payload.filter((b) => b >= 32 && b <= 126)).trim();
       if (ascii) {
@@ -299,14 +344,20 @@ export class NothingRfcommBridge {
   }
 
   private async sendCommand(commandId: number, payload: number[]): Promise<void> {
-    if (!this.writer) return;
     const frame = buildNothingPacket(commandId, payload, this.sequence);
     this.sequence = (this.sequence + 1) & 0xff;
-    await this.writer.write(frame);
+
+    if (this.nativeConnected) {
+      await nativeRfcommSend(frame);
+      return;
+    }
+    if (this.writer) {
+      await this.writer.write(frame);
+    }
   }
 
   async setAnc(mode: AncMode, intensity: AncIntensity): Promise<void> {
-    let modeByte = 0x05; // Off
+    let modeByte = 0x05;
     if (mode === 'transparency') {
       modeByte = 0x07;
     } else if (mode === 'anc') {

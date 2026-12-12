@@ -204,6 +204,11 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
                 is active on Windows Bluetooth. Link the RFCOMM control channel to change Noise
                 Cancellation, Equalizer, and view live battery levels.
               </p>
+              {connection.lastError && (
+                <p className="rounded-lg border border-[#D71921]/30 bg-[#D71921]/10 px-3 py-2 text-[11px] leading-relaxed text-[#ff8a90]">
+                  {connection.lastError}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={onConnectBluetooth}

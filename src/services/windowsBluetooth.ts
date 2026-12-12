@@ -56,6 +56,40 @@ export async function quitNativeApp(): Promise<void> {
   if (invoke) await invoke('quit_app');
 }
 
+export interface NativeRfcommSnapshot {
+  connected: boolean;
+  address?: string | null;
+  name?: string | null;
+  channel?: string | null;
+  rx_chunks: number[][];
+  last_error?: string | null;
+}
+
+export async function nativeRfcommConnect(address: string, name: string): Promise<string> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Native Windows Bluetooth RFCOMM is only available in the desktop app.');
+  }
+  return invoke<string>('rfcomm_connect', { address, name });
+}
+
+export async function nativeRfcommDisconnect(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) await invoke('rfcomm_disconnect');
+}
+
+export async function nativeRfcommSend(bytes: Uint8Array): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke('rfcomm_send', { bytes: Array.from(bytes) });
+}
+
+export async function nativeRfcommPollState(): Promise<NativeRfcommSnapshot | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<NativeRfcommSnapshot>('rfcomm_poll_state');
+}
+
 /**
  * Queries connected Nothing / CMF audio devices on Windows via native Win32 Bluetooth APIs
  * (when running inside the Windows desktop app) or browser MediaDevices audio endpoints.

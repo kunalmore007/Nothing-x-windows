@@ -20,7 +20,7 @@ import { NoiseControlPanel } from './components/NoiseControlPanel';
 import { OverviewPanel } from './components/OverviewPanel';
 import { TrayFlyout } from './components/TrayFlyout';
 import { WindowsTaskbar } from './components/WindowsTaskbar';
-import { createInitialDeviceState, NOTHING_DEVICES } from './data/devices';
+import { createInitialDeviceState, matchNothingDevice, NOTHING_DEVICES } from './data/devices';
 import { audioFeedback } from './services/audioFeedback';
 import { nothingBridge } from './services/nothingProtocol';
 import {
@@ -28,6 +28,7 @@ import {
   hideNativeMainWindow,
   hideNativeTrayFlyout,
   isRunningInWindowsDesktop,
+  nativeRfcommPollState,
   openNativeMainWindow,
   toggleNativeTrayFlyout,
 } from './services/windowsBluetooth';
@@ -174,56 +175,127 @@ export default function App() {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
-  // Automatic Windows Bluetooth detection (native Win32 in desktop app + MediaDevices fallback)
-  const scanWindowsBluetooth = useCallback(async (manual = false) => {
-    if (connectionModeRef.current === 'demo') return;
-    if (manual) {
-      setConnection((prev) => ({ ...prev, scanning: true, lastError: undefined }));
-    }
+  const autoLinkAttemptedAddrRef = useRef<string | null>(null);
 
-    const detected = await detectConnectedNothingDevice();
+  // Automatic Windows Bluetooth detection + shared native RFCOMM state polling
+  const scanWindowsBluetooth = useCallback(
+    async (manual = false) => {
+      if (connectionModeRef.current === 'demo') return;
+      if (manual) {
+        setConnection((prev) => ({ ...prev, scanning: true, lastError: undefined }));
+      }
 
-    if (detected) {
-      setActiveDeviceId(detected.spec.id);
-      setConnection((prev) => {
-        if (prev.mode === 'demo') return prev;
-        if (prev.mode === 'rfcomm') {
+      // 1. Check shared native Windows RFCOMM socket state first (shared between main & tray-flyout!)
+      if (isNativeDesktop) {
+        const snap = await nativeRfcommPollState();
+        if (snap) {
+          nothingBridge.setNativeConnected(snap.connected);
+          if (snap.rx_chunks.length > 0) {
+            for (const chunk of snap.rx_chunks) {
+              nothingBridge.feedIncomingBytes(chunk);
+            }
+          }
+          if (snap.connected) {
+            const matched = snap.name ? matchNothingDevice(snap.name) : null;
+            if (matched) {
+              setActiveDeviceId(matched.id);
+            }
+            setConnection((prev) => ({
+              ...prev,
+              mode: 'rfcomm',
+              connecting: false,
+              scanning: false,
+              detectedName: snap.name ?? prev.detectedName,
+              detectedAddress: snap.address ?? prev.detectedAddress,
+              portLabel: snap.channel ?? prev.portLabel ?? 'Windows RFCOMM',
+              lastError: undefined,
+            }));
+            return;
+          }
+        }
+      }
+
+      // 2. Check Windows Bluetooth connected devices (Win32 API / MediaDevices fallback)
+      const detected = await detectConnectedNothingDevice();
+
+      if (detected) {
+        setActiveDeviceId(detected.spec.id);
+        setConnection((prev) => {
+          if (prev.mode === 'demo') return prev;
+          if (prev.mode === 'rfcomm' && nothingBridge.isConnected) {
+            return {
+              ...prev,
+              scanning: false,
+              detectedName: detected.name,
+              detectedAddress: detected.address,
+            };
+          }
           return {
             ...prev,
+            mode: 'bluetooth_audio',
             scanning: false,
             detectedName: detected.name,
             detectedAddress: detected.address,
+            lastError: manual ? undefined : prev.lastError,
           };
-        }
-        return {
-          ...prev,
-          mode: 'bluetooth_audio',
-          scanning: false,
-          detectedName: detected.name,
-          detectedAddress: detected.address,
-          lastError: undefined,
-        };
-      });
-    } else {
-      setConnection((prev) => {
-        if (prev.mode === 'demo') return prev;
-        if (prev.mode === 'rfcomm' && nothingBridge.isConnected) {
-          return { ...prev, scanning: false };
-        }
-        setActiveDeviceId(null);
-        return {
-          mode: 'disconnected',
-          connecting: false,
-          scanning: false,
-          lastError: manual
-            ? 'No connected Nothing or CMF Bluetooth audio device was found on Windows. Connect your earbuds in Windows Bluetooth settings first.'
-            : prev.lastError,
-        };
-      });
-    }
-  }, []);
+        });
 
-  // Poll cleanly every 3 seconds when visible + listen for Windows audio devicechange
+        // Auto-link native Windows RFCOMM socket once automatically when buds appear
+        if (
+          isNativeDesktop &&
+          !isStandaloneTray &&
+          detected.address &&
+          autoLinkAttemptedAddrRef.current !== detected.address &&
+          !nothingBridge.isConnected
+        ) {
+          autoLinkAttemptedAddrRef.current = detected.address;
+          setConnection((prev) => ({ ...prev, connecting: true, lastError: undefined }));
+          try {
+            const info = await nothingBridge.connect(detected.address, detected.name);
+            setConnection((prev) => ({
+              ...prev,
+              mode: 'rfcomm',
+              connecting: false,
+              scanning: false,
+              detectedName: detected.name,
+              detectedAddress: detected.address,
+              portLabel: info.label,
+              lastError: undefined,
+              lastSyncedAt: Date.now(),
+            }));
+          } catch (err) {
+            const message =
+              err instanceof Error ? err.message : 'Native RFCOMM auto-link failed.';
+            setConnection((prev) => ({
+              ...prev,
+              connecting: false,
+              lastError: message,
+            }));
+          }
+        }
+      } else {
+        autoLinkAttemptedAddrRef.current = null;
+        setConnection((prev) => {
+          if (prev.mode === 'demo') return prev;
+          if (prev.mode === 'rfcomm' && nothingBridge.isConnected) {
+            return { ...prev, scanning: false };
+          }
+          setActiveDeviceId(null);
+          return {
+            mode: 'disconnected',
+            connecting: false,
+            scanning: false,
+            lastError: manual
+              ? 'No connected Nothing or CMF Bluetooth audio device was found on Windows. Connect your earbuds in Windows Bluetooth settings first.'
+              : prev.lastError,
+          };
+        });
+      }
+    },
+    [isNativeDesktop, isStandaloneTray]
+  );
+
+  // Poll cleanly when visible + listen for Windows audio devicechange
   useEffect(() => {
     void scanWindowsBluetooth(false);
 
@@ -231,18 +303,24 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void scanWindowsBluetooth(false);
       }
-    }, 3000);
+    }, isNativeDesktop ? 1500 : 3000);
 
     const onDeviceChange = () => {
       void scanWindowsBluetooth(false);
     };
 
+    const onWindowFocus = () => {
+      void scanWindowsBluetooth(false);
+    };
+
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+    window.addEventListener('focus', onWindowFocus);
     return () => {
       window.clearInterval(interval);
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+      window.removeEventListener('focus', onWindowFocus);
     };
-  }, [scanWindowsBluetooth]);
+  }, [scanWindowsBluetooth, isNativeDesktop]);
 
   // Wire bidirectional RFCOMM callbacks for live model auto-detection, battery, ANC, and disconnect
   useEffect(() => {
@@ -477,9 +555,9 @@ export default function App() {
   const handleConnectBluetooth = useCallback(async () => {
     setConnection((prev) => ({ ...prev, connecting: true, lastError: undefined }));
     try {
-      // Check Windows Bluetooth first so we already know exact connected device model (e.g. CMF Buds Pro 2)
+      // Detect active Windows Bluetooth Nothing/CMF device first to get exact model + MAC address
       const detected = await detectConnectedNothingDevice();
-      const info = await nothingBridge.connect();
+      const info = await nothingBridge.connect(detected?.address, detected?.name);
 
       if (detected) {
         setActiveDeviceId(detected.spec.id);
@@ -502,6 +580,8 @@ export default function App() {
       const message =
         err instanceof Error
           ? err.message
+          : typeof err === 'string'
+          ? err
           : 'Bluetooth RFCOMM pairing was canceled or unavailable.';
       setConnection((prev) => ({
         ...prev,
