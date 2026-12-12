@@ -25,12 +25,15 @@ import { audioFeedback } from './services/audioFeedback';
 import { nothingBridge } from './services/nothingProtocol';
 import {
   detectConnectedNothingDevice,
+  getNativeWindowsStartup,
   hideNativeMainWindow,
   hideNativeTrayFlyout,
   isRunningInWindowsDesktop,
   nativeRfcommPollState,
   nativeRfcommRefreshBattery,
   openNativeMainWindow,
+  setNativeCloseToTray,
+  setNativeWindowsStartup,
   subscribeNativeRfcommState,
   toggleNativeTrayFlyout,
   type NativeRfcommSnapshot,
@@ -59,7 +62,7 @@ const STORAGE_KEYS = {
 const DEFAULT_PREFERENCES: AppPreferences = {
   graphicsMode: 'acrylic',
   accentTone: 'crimson',
-  launchAtStartup: true,
+  launchAtStartup: false,
   minimizeToTray: true,
   closeToTray: true,
   showBatteryInTray: true,
@@ -149,6 +152,10 @@ export default function App() {
   connectionModeRef.current = connection.mode;
   const activeDeviceIdRef = useRef(activeDeviceId);
   activeDeviceIdRef.current = activeDeviceId;
+  const deviceStatesRef = useRef(deviceStates);
+  deviceStatesRef.current = deviceStates;
+  const lastAppliedRevRef = useRef<number>(-1);
+  const customEqTimerRef = useRef<number | null>(null);
 
   const activeDevice = useMemo(() => {
     if (!activeDeviceId) return null;
@@ -180,24 +187,85 @@ export default function App() {
     }
   }, [preferences]);
 
+  // Sync real Windows startup registry state & close-to-tray behavior on native desktop startup
+  useEffect(() => {
+    if (!isNativeDesktop) return;
+    void setNativeCloseToTray(preferences.closeToTray);
+    void getNativeWindowsStartup().then((actualEnabled) => {
+      if (typeof actualEnabled === 'boolean') {
+        setPreferences((prev) =>
+          prev.launchAtStartup === actualEnabled
+            ? prev
+            : { ...prev, launchAtStartup: actualEnabled }
+        );
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isNativeDesktop]);
+
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEYS.deviceStates) {
-        setDeviceStates(loadInitialStates(true));
+        const incoming = loadInitialStates(true);
+        setDeviceStates((prev) => {
+          // On native Windows desktop while RFCOMM is live, Rust owns live hardware telemetry fields
+          // so localStorage sync must never overwrite them with stale cached values.
+          if (isNativeDesktop && connectionModeRef.current === 'rfcomm') {
+            const merged: Record<string, DeviceRuntimeState> = {};
+            for (const d of NOTHING_DEVICES) {
+              const cur = prev[d.id];
+              const inc = incoming[d.id];
+              merged[d.id] = cur
+                ? {
+                    ...inc,
+                    battery: cur.battery,
+                    ancMode: cur.ancMode,
+                    ancIntensity: cur.ancIntensity,
+                    eqPreset: cur.eqPreset,
+                    bassEnhance: cur.bassEnhance,
+                    bassEnhanceLevel: cur.bassEnhanceLevel,
+                    spatialAudio: cur.spatialAudio,
+                    inEarDetection: cur.inEarDetection,
+                    lowLatency: cur.lowLatency,
+                  }
+                : inc;
+            }
+            return merged;
+          }
+          return incoming;
+        });
       } else if (e.key === STORAGE_KEYS.preferences) {
-        setPreferences(loadPreferences());
+        const nextPrefs = loadPreferences();
+        setPreferences(nextPrefs);
+        if (isNativeDesktop) {
+          void setNativeCloseToTray(nextPrefs.closeToTray);
+        }
       }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [isNativeDesktop]);
 
   const autoLinkAttemptedAddrRef = useRef<string | null>(null);
 
-  // Apply canonical Rust RFCOMM telemetry snapshot (non-destructive, shared by both main & tray-flyout)
+  // Apply canonical Rust RFCOMM telemetry snapshot (non-destructive, monotonic state_rev across main & tray-flyout)
   const applyNativeRfcommSnapshot = useCallback((snap: NativeRfcommSnapshot): boolean => {
     if (connectionModeRef.current === 'demo') return false;
     nothingBridge.setNativeConnected(snap.connected);
+
+    // Drop out-of-order snapshots; skip redundant re-applies when this exact revision is already reflected
+    if (snap.state_rev < lastAppliedRevRef.current) {
+      return snap.connected;
+    }
+    const alreadySyncedThisRev =
+      snap.state_rev === lastAppliedRevRef.current &&
+      snap.connected &&
+      connectionModeRef.current === 'rfcomm' &&
+      activeDeviceIdRef.current !== null;
+    if (alreadySyncedThisRev) {
+      return true;
+    }
+    lastAppliedRevRef.current = snap.state_rev;
 
     const hasRfcommBattery =
       snap.battery.left !== null ||
@@ -214,7 +282,17 @@ export default function App() {
         setActiveDeviceId(matched.id);
       }
 
-      if (targetId && (hasAnyBattery || snap.anc_mode)) {
+      const hasFeatureTelemetry =
+        Boolean(snap.anc_mode) ||
+        Boolean(snap.anc_intensity) ||
+        Boolean(snap.eq_preset) ||
+        typeof snap.bass_enhance === 'boolean' ||
+        typeof snap.bass_enhance_level === 'number' ||
+        typeof snap.spatial_audio === 'boolean' ||
+        typeof snap.in_ear_detection === 'boolean' ||
+        typeof snap.low_latency === 'boolean';
+
+      if (targetId && (hasAnyBattery || hasFeatureTelemetry)) {
         setDeviceStates((prevStates) => {
           const spec = NOTHING_DEVICES.find((d) => d.id === targetId);
           if (!spec) return prevStates;
@@ -262,6 +340,30 @@ export default function App() {
             snap.anc_intensity === 'adaptive'
               ? snap.anc_intensity
               : current.ancIntensity;
+          const nextEqPreset: EqPresetId =
+            snap.eq_preset === 'balanced' ||
+            snap.eq_preset === 'voice' ||
+            snap.eq_preset === 'more_treble' ||
+            snap.eq_preset === 'more_bass' ||
+            snap.eq_preset === 'custom'
+              ? snap.eq_preset
+              : current.eqPreset;
+          const nextBassEnhance =
+            typeof snap.bass_enhance === 'boolean' ? snap.bass_enhance : current.bassEnhance;
+          const nextBassLevel =
+            typeof snap.bass_enhance_level === 'number' &&
+            snap.bass_enhance_level >= 1 &&
+            snap.bass_enhance_level <= 5
+              ? snap.bass_enhance_level
+              : current.bassEnhanceLevel;
+          const nextSpatialAudio =
+            typeof snap.spatial_audio === 'boolean' ? snap.spatial_audio : current.spatialAudio;
+          const nextInEar =
+            typeof snap.in_ear_detection === 'boolean'
+              ? snap.in_ear_detection
+              : current.inEarDetection;
+          const nextLowLatency =
+            typeof snap.low_latency === 'boolean' ? snap.low_latency : current.lowLatency;
 
           return {
             ...prevStates,
@@ -270,6 +372,12 @@ export default function App() {
               battery: nextBattery,
               ancMode: nextAncMode,
               ancIntensity: nextAncIntensity,
+              eqPreset: nextEqPreset,
+              bassEnhance: nextBassEnhance,
+              bassEnhanceLevel: nextBassLevel,
+              spatialAudio: nextSpatialAudio,
+              inEarDetection: nextInEar,
+              lowLatency: nextLowLatency,
             },
           };
         });
@@ -579,6 +687,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       audioFeedback.stopLocatorChirp();
+      if (customEqTimerRef.current !== null) {
+        window.clearTimeout(customEqTimerRef.current);
+      }
     };
   }, []);
 
@@ -598,114 +709,171 @@ export default function App() {
 
   const handleSetAncMode = useCallback(
     (mode: AncMode) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setAnc(mode, prev.ancIntensity);
-        }
-        return { ...prev, ancMode: mode };
-      });
+      if (!activeDevice || controlsLocked) return;
+      const current =
+        deviceStatesRef.current[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+      const intensity = current.ancIntensity;
+
+      updateActiveDeviceState((prev) => ({ ...prev, ancMode: mode }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setAnc(mode, intensity);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleSetAncIntensity = useCallback(
     (intensity: AncIntensity) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setAnc(prev.ancMode, intensity);
-        }
-        return { ...prev, ancIntensity: intensity };
-      });
+      if (!activeDevice || controlsLocked) return;
+      // Selecting an intensity always activates ANC mode cleanly alongside the chosen strength
+      updateActiveDeviceState((prev) => ({
+        ...prev,
+        ancMode: 'anc',
+        ancIntensity: intensity,
+      }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setAnc('anc', intensity);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
+  );
+
+  const handleTogglePersonalizedAnc = useCallback(
+    (enabled: boolean) => {
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, personalizedAnc: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setPersonalizedAnc(enabled);
+      }
+    },
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleSelectEqPreset = useCallback(
     (preset: EqPresetId) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setEqPreset(preset);
-        }
-        return { ...prev, eqPreset: preset };
-      });
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, eqPreset: preset }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setEqPreset(preset);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleChangeCustomBand = useCallback(
     (band: keyof CustomEqBands, value: number) => {
-      updateActiveDeviceState((prev) => {
-        const nextBands = { ...prev.customEq, [band]: value };
-        if (nothingBridge.isConnected) {
+      if (!activeDevice || controlsLocked) return;
+      const current =
+        deviceStatesRef.current[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+      const switchingToCustom = current.eqPreset !== 'custom';
+      const nextBands = { ...current.customEq, [band]: value };
+
+      updateActiveDeviceState((prev) => ({
+        ...prev,
+        eqPreset: 'custom',
+        customEq: nextBands,
+      }));
+
+      if (nothingBridge.isConnected) {
+        if (switchingToCustom) {
           void nothingBridge.setEqPreset('custom');
-          void nothingBridge.setCustomEq(nextBands);
         }
-        return {
-          ...prev,
-          eqPreset: 'custom',
-          customEq: nextBands,
-        };
-      });
+        if (customEqTimerRef.current !== null) {
+          window.clearTimeout(customEqTimerRef.current);
+        }
+        customEqTimerRef.current = window.setTimeout(() => {
+          customEqTimerRef.current = null;
+          if (nothingBridge.isConnected) {
+            void nothingBridge.setCustomEq(nextBands);
+          }
+        }, 120);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleResetCustomEq = useCallback(() => {
+    if (!activeDevice || controlsLocked) return;
     const flat: CustomEqBands = { bass: 0, mid: 0, treble: 0 };
-    updateActiveDeviceState((prev) => {
-      if (nothingBridge.isConnected) {
-        void nothingBridge.setCustomEq(flat);
-      }
-      return { ...prev, eqPreset: 'custom', customEq: flat };
-    });
-  }, [updateActiveDeviceState]);
+    if (customEqTimerRef.current !== null) {
+      window.clearTimeout(customEqTimerRef.current);
+      customEqTimerRef.current = null;
+    }
+    updateActiveDeviceState((prev) => ({ ...prev, eqPreset: 'custom', customEq: flat }));
+    if (nothingBridge.isConnected) {
+      void nothingBridge.setEqPreset('custom');
+      void nothingBridge.setCustomEq(flat);
+    }
+  }, [activeDevice, controlsLocked, updateActiveDeviceState]);
 
   const handleToggleBassEnhance = useCallback(
     (enabled: boolean) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setBassEnhance(enabled, prev.bassEnhanceLevel);
-        }
-        return { ...prev, bassEnhance: enabled };
-      });
+      if (!activeDevice || controlsLocked) return;
+      const current =
+        deviceStatesRef.current[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+      updateActiveDeviceState((prev) => ({ ...prev, bassEnhance: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setBassEnhance(enabled, current.bassEnhanceLevel);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleChangeBassLevel = useCallback(
     (level: number) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setBassEnhance(prev.bassEnhance, level);
-        }
-        return { ...prev, bassEnhanceLevel: level };
-      });
+      if (!activeDevice || controlsLocked) return;
+      const current =
+        deviceStatesRef.current[activeDevice.id] ?? createInitialDeviceState(activeDevice);
+      updateActiveDeviceState((prev) => ({ ...prev, bassEnhanceLevel: level }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setBassEnhance(current.bassEnhance, level);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
+  );
+
+  const handleToggleSpatial = useCallback(
+    (enabled: boolean) => {
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setSpatialAudio(enabled);
+      }
+    },
+    [activeDevice, controlsLocked, updateActiveDeviceState]
+  );
+
+  const handleTogglePersonalSound = useCallback(
+    (enabled: boolean) => {
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, personalSound: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setPersonalSound(enabled);
+      }
+    },
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleToggleInEar = useCallback(
     (enabled: boolean) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setInEarDetection(enabled);
-        }
-        return { ...prev, inEarDetection: enabled };
-      });
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, inEarDetection: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setInEarDetection(enabled);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleToggleLowLatency = useCallback(
     (enabled: boolean) => {
-      updateActiveDeviceState((prev) => {
-        if (nothingBridge.isConnected) {
-          void nothingBridge.setLowLatency(enabled);
-        }
-        return { ...prev, lowLatency: enabled };
-      });
+      if (!activeDevice || controlsLocked) return;
+      updateActiveDeviceState((prev) => ({ ...prev, lowLatency: enabled }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setLowLatency(enabled);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleRingBuds = useCallback(
@@ -808,6 +976,7 @@ export default function App() {
 
   const handleUpdateGesture = useCallback(
     (side: 'left' | 'right', gesture: keyof EarbudGestures, action: GestureAction) => {
+      if (!activeDevice || controlsLocked) return;
       updateActiveDeviceState((prev) => ({
         ...prev,
         gestures: {
@@ -818,12 +987,16 @@ export default function App() {
           },
         },
       }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setGesture(side, gesture, action);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleUpdateSmartDial = useCallback(
     (control: keyof SmartDialConfig, action: SmartDialAction) => {
+      if (!activeDevice || controlsLocked) return;
       updateActiveDeviceState((prev) => ({
         ...prev,
         smartDial: {
@@ -831,36 +1004,79 @@ export default function App() {
           [control]: action,
         },
       }));
+      if (nothingBridge.isConnected) {
+        void nothingBridge.setSmartDial(control, action);
+      }
     },
-    [updateActiveDeviceState]
+    [activeDevice, controlsLocked, updateActiveDeviceState]
   );
 
   const handleResetGestures = useCallback(() => {
-    if (!activeDevice) return;
+    if (!activeDevice || controlsLocked) return;
     const fresh = createInitialDeviceState(activeDevice);
     updateActiveDeviceState((prev) => ({
       ...prev,
       gestures: fresh.gestures,
       smartDial: fresh.smartDial,
     }));
-  }, [activeDevice, updateActiveDeviceState]);
 
-  const handleActivateHost = useCallback(
-    (hostId: string) => {
-      updateActiveDeviceState((prev) => ({
-        ...prev,
-        pairedHosts: prev.pairedHosts.map((h) => ({
-          ...h,
-          active: h.id === hostId,
-        })),
-      }));
+    if (nothingBridge.isConnected) {
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      void (async () => {
+        const sides: Array<'left' | 'right'> = ['left', 'right'];
+        const slots: Array<keyof EarbudGestures> = [
+          'doublePinch',
+          'triplePinch',
+          'pinchHold',
+          'doublePinchHold',
+        ];
+        for (const side of sides) {
+          for (const slot of slots) {
+            if (!nothingBridge.isConnected) return;
+            await nothingBridge.setGesture(side, slot, fresh.gestures[side][slot]);
+            await pause(55);
+          }
+        }
+        if (activeDevice.capabilities.hasSmartDial) {
+          const dialSlots: Array<keyof SmartDialConfig> = [
+            'rotate',
+            'singlePress',
+            'doublePress',
+            'pressHold',
+          ];
+          for (const slot of dialSlots) {
+            if (!nothingBridge.isConnected) return;
+            await nothingBridge.setSmartDial(slot, fresh.smartDial[slot]);
+            await pause(55);
+          }
+        }
+      })();
+    }
+  }, [activeDevice, controlsLocked, updateActiveDeviceState]);
+
+  const handleUpdatePreferences = useCallback(
+    (patch: Partial<AppPreferences>) => {
+      setPreferences((prev) => ({ ...prev, ...patch }));
+
+      if (isNativeDesktop && typeof patch.closeToTray === 'boolean') {
+        void setNativeCloseToTray(patch.closeToTray);
+      }
+
+      if (isNativeDesktop && typeof patch.launchAtStartup === 'boolean') {
+        const requested = patch.launchAtStartup;
+        void setNativeWindowsStartup(requested)
+          .then((actual) => {
+            setPreferences((prev) =>
+              prev.launchAtStartup === actual ? prev : { ...prev, launchAtStartup: actual }
+            );
+          })
+          .catch(() => {
+            setPreferences((prev) => ({ ...prev, launchAtStartup: !requested }));
+          });
+      }
     },
-    [updateActiveDeviceState]
+    [isNativeDesktop]
   );
-
-  const handleUpdatePreferences = useCallback((patch: Partial<AppPreferences>) => {
-    setPreferences((prev) => ({ ...prev, ...patch }));
-  }, []);
 
   const navItems: Array<{ id: NavSection; label: string; icon: React.ReactNode }> = [
     { id: 'overview', label: 'Overview', icon: <Headphones className="h-4 w-4" /> },
@@ -907,9 +1123,7 @@ export default function App() {
         onToggleBassEnhance={handleToggleBassEnhance}
         onToggleLowLatency={handleToggleLowLatency}
         onToggleInEar={handleToggleInEar}
-        onToggleSpatial={(val) =>
-          updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-        }
+        onToggleSpatial={handleToggleSpatial}
         onToggleRing={() => handleRingBuds(ringingSide ? null : 'both')}
         onToggleWindow={() => void openNativeMainWindow()}
         onToggleLiteMode={() =>
@@ -1178,10 +1392,6 @@ export default function App() {
                     ringingSide={ringingSide}
                     onToggleInEar={handleToggleInEar}
                     onToggleLowLatency={handleToggleLowLatency}
-                    onToggleDualConnection={(val) =>
-                      updateActiveDeviceState((prev) => ({ ...prev, dualConnection: val }))
-                    }
-                    onActivateHost={handleActivateHost}
                     onRingBuds={handleRingBuds}
                     onUpdatePreferences={handleUpdatePreferences}
                     onConnectBluetooth={handleConnectBluetooth}
@@ -1215,9 +1425,7 @@ export default function App() {
                         onToggleLowLatency={handleToggleLowLatency}
                         onToggleInEar={handleToggleInEar}
                         onToggleBassEnhance={handleToggleBassEnhance}
-                        onToggleSpatial={(val) =>
-                          updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-                        }
+                        onToggleSpatial={handleToggleSpatial}
                         onNavigate={setActiveNav}
                       />
                     )}
@@ -1235,12 +1443,7 @@ export default function App() {
                           graphicsMode={preferences.graphicsMode}
                           onSetAncMode={handleSetAncMode}
                           onSetAncIntensity={handleSetAncIntensity}
-                          onToggleWindReduction={(val) =>
-                            updateActiveDeviceState((prev) => ({ ...prev, windReduction: val }))
-                          }
-                          onTogglePersonalizedAnc={(val) =>
-                            updateActiveDeviceState((prev) => ({ ...prev, personalizedAnc: val }))
-                          }
+                          onTogglePersonalizedAnc={handleTogglePersonalizedAnc}
                         />
                       </div>
                     )}
@@ -1261,12 +1464,8 @@ export default function App() {
                           onResetCustomEq={handleResetCustomEq}
                           onToggleBassEnhance={handleToggleBassEnhance}
                           onChangeBassLevel={handleChangeBassLevel}
-                          onToggleSpatial={(val) =>
-                            updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-                          }
-                          onTogglePersonalSound={(val) =>
-                            updateActiveDeviceState((prev) => ({ ...prev, personalSound: val }))
-                          }
+                          onToggleSpatial={handleToggleSpatial}
+                          onTogglePersonalSound={handleTogglePersonalSound}
                         />
                       </div>
                     )}
@@ -1345,9 +1544,7 @@ export default function App() {
             onToggleBassEnhance={handleToggleBassEnhance}
             onToggleLowLatency={handleToggleLowLatency}
             onToggleInEar={handleToggleInEar}
-            onToggleSpatial={(val) =>
-              updateActiveDeviceState((prev) => ({ ...prev, spatialAudio: val }))
-            }
+            onToggleSpatial={handleToggleSpatial}
             onToggleRing={() => handleRingBuds(ringingSide ? null : 'both')}
             onToggleWindow={() => setWindowOpen((prev) => !prev)}
             onToggleLiteMode={() =>

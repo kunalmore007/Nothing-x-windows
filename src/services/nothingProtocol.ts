@@ -4,14 +4,19 @@ import type {
   AncMode,
   BatteryState,
   CustomEqBands,
+  EarbudGestures,
   EqPresetId,
+  GestureAction,
   NothingDeviceSpec,
+  SmartDialAction,
+  SmartDialConfig,
 } from '../types/nothing';
 import {
   isRunningInWindowsDesktop,
   nativeRfcommConnect,
   nativeRfcommDisconnect,
   nativeRfcommSend,
+  nativeRfcommSetAnc,
 } from './windowsBluetooth';
 
 // Authentic Nothing / CMF Bluetooth RFCOMM Serial Port Profile UUIDs
@@ -363,6 +368,10 @@ export class NothingRfcommBridge {
   }
 
   async setAnc(mode: AncMode, intensity: AncIntensity): Promise<void> {
+    if (this.nativeConnected) {
+      await nativeRfcommSetAnc(mode, intensity);
+      return;
+    }
     let modeByte = 0x05;
     if (mode === 'transparency') {
       modeByte = 0x07;
@@ -376,6 +385,10 @@ export class NothingRfcommBridge {
       modeByte = intensityMap[intensity];
     }
     await this.sendCommand(0xf00f, [0x01, modeByte, 0x00]);
+  }
+
+  async setPersonalizedAnc(enabled: boolean): Promise<void> {
+    await this.sendCommand(0xf011, [enabled ? 0x01 : 0x00]);
   }
 
   async setEqPreset(preset: EqPresetId): Promise<void> {
@@ -402,6 +415,69 @@ export class NothingRfcommBridge {
   async setBassEnhance(enabled: boolean, level: number): Promise<void> {
     const clamped = Math.max(1, Math.min(5, level));
     await this.sendCommand(0xf051, [enabled ? 0x01 : 0x00, clamped * 2]);
+  }
+
+  async setSpatialAudio(enabled: boolean): Promise<void> {
+    await this.sendCommand(0xf04f, [enabled ? 0x01 : 0x00]);
+  }
+
+  async setPersonalSound(enabled: boolean): Promise<void> {
+    await this.sendCommand(0xf015, [enabled ? 0x01 : 0x00]);
+  }
+
+  async setGesture(
+    side: 'left' | 'right',
+    gesture: keyof EarbudGestures,
+    action: GestureAction
+  ): Promise<void> {
+    const deviceByte = side === 'left' ? 0x02 : 0x03;
+    const gestureTypeMap: Record<keyof EarbudGestures, number> = {
+      doublePinch: 0x02,
+      triplePinch: 0x03,
+      pinchHold: 0x07,
+      doublePinchHold: 0x09,
+    };
+    const actionMap: Record<GestureAction, number> = {
+      none: 0x01,
+      play_pause: 0x02,
+      prev_track: 0x08,
+      next_track: 0x09,
+      noise_control: 0x0a,
+      voice_assistant: 0x0b,
+      volume_up: 0x12,
+      volume_down: 0x13,
+    };
+    await this.sendCommand(0xf003, [
+      0x01,
+      deviceByte,
+      0x01,
+      gestureTypeMap[gesture],
+      actionMap[action],
+    ]);
+  }
+
+  async setSmartDial(control: keyof SmartDialConfig, action: SmartDialAction): Promise<void> {
+    const controlTypeMap: Record<keyof SmartDialConfig, number> = {
+      singlePress: 0x01,
+      doublePress: 0x02,
+      pressHold: 0x07,
+      rotate: 0x0a,
+    };
+    const actionMap: Record<SmartDialAction, number> = {
+      none: 0x01,
+      play_pause: 0x02,
+      noise_control: 0x0a,
+      voice_assistant: 0x0b,
+      low_latency: 0x14,
+      volume: 0x15,
+    };
+    await this.sendCommand(0xf003, [
+      0x01,
+      0x04,
+      0x01,
+      controlTypeMap[control],
+      actionMap[action],
+    ]);
   }
 
   async setInEarDetection(enabled: boolean): Promise<void> {

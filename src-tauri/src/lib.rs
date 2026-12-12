@@ -1,5 +1,9 @@
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -38,6 +42,7 @@ impl BatterySnapshot {
 
 #[derive(Serialize, Clone)]
 struct NativeRfcommState {
+    state_rev: u64,
     connected: bool,
     connecting: bool,
     address: Option<String>,
@@ -46,12 +51,19 @@ struct NativeRfcommState {
     battery: BatterySnapshot,
     anc_mode: Option<String>,
     anc_intensity: Option<String>,
+    eq_preset: Option<String>,
+    bass_enhance: Option<bool>,
+    bass_enhance_level: Option<u8>,
+    spatial_audio: Option<bool>,
+    in_ear_detection: Option<bool>,
+    low_latency: Option<bool>,
     firmware: Option<String>,
     last_error: Option<String>,
     rx_packet_count: u32,
 }
 
 struct RfcommInner {
+    state_rev: u64,
     connected: bool,
     connecting: bool,
     address: Option<String>,
@@ -60,6 +72,13 @@ struct RfcommInner {
     battery: BatterySnapshot,
     anc_mode: Option<String>,
     anc_intensity: Option<String>,
+    anc_lock_until: Option<Instant>,
+    eq_preset: Option<String>,
+    bass_enhance: Option<bool>,
+    bass_enhance_level: Option<u8>,
+    spatial_audio: Option<bool>,
+    in_ear_detection: Option<bool>,
+    low_latency: Option<bool>,
     firmware: Option<String>,
     last_error: Option<String>,
     rx_packet_count: u32,
@@ -71,6 +90,7 @@ struct RfcommInner {
 impl Default for RfcommInner {
     fn default() -> Self {
         Self {
+            state_rev: 0,
             connected: false,
             connecting: false,
             address: None,
@@ -79,6 +99,13 @@ impl Default for RfcommInner {
             battery: BatterySnapshot::default(),
             anc_mode: None,
             anc_intensity: None,
+            anc_lock_until: None,
+            eq_preset: None,
+            bass_enhance: None,
+            bass_enhance_level: None,
+            spatial_audio: None,
+            in_ear_detection: None,
+            low_latency: None,
             firmware: None,
             last_error: None,
             rx_packet_count: 0,
@@ -90,8 +117,27 @@ impl Default for RfcommInner {
 }
 
 impl RfcommInner {
+    fn bump_rev(&mut self) {
+        self.state_rev = self.state_rev.wrapping_add(1);
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.battery = BatterySnapshot::default();
+        self.anc_mode = None;
+        self.anc_intensity = None;
+        self.anc_lock_until = None;
+        self.eq_preset = None;
+        self.bass_enhance = None;
+        self.bass_enhance_level = None;
+        self.spatial_audio = None;
+        self.in_ear_detection = None;
+        self.low_latency = None;
+        self.firmware = None;
+    }
+
     fn snapshot(&self) -> NativeRfcommState {
         NativeRfcommState {
+            state_rev: self.state_rev,
             connected: self.connected,
             connecting: self.connecting,
             address: self.address.clone(),
@@ -100,6 +146,12 @@ impl RfcommInner {
             battery: self.battery.clone(),
             anc_mode: self.anc_mode.clone(),
             anc_intensity: self.anc_intensity.clone(),
+            eq_preset: self.eq_preset.clone(),
+            bass_enhance: self.bass_enhance,
+            bass_enhance_level: self.bass_enhance_level,
+            spatial_audio: self.spatial_audio,
+            in_ear_detection: self.in_ear_detection,
+            low_latency: self.low_latency,
             firmware: self.firmware.clone(),
             last_error: self.last_error.clone(),
             rx_packet_count: self.rx_packet_count,
@@ -110,6 +162,19 @@ impl RfcommInner {
 #[derive(Clone, Default)]
 struct RfcommManager {
     inner: Arc<Mutex<RfcommInner>>,
+}
+
+#[derive(Clone)]
+struct AppBehaviorState {
+    close_to_tray: Arc<AtomicBool>,
+}
+
+impl Default for AppBehaviorState {
+    fn default() -> Self {
+        Self {
+            close_to_tray: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 /// Standard CRC16-MODBUS checksum used in Nothing / CMF RFCOMM frames.
@@ -253,41 +318,124 @@ fn parse_nothing_frame(cmd_le: u16, cmd_be: u16, payload: &[u8], inner: &mut Rfc
         return false;
     }
 
-    // 3. ANC state packets (0x401E / 0xC01E / 0xE003 / 0x400F / 0xF00F)
-    let is_anc_cmd = matches!(cmd_le, 0x401E | 0xC01E | 0xE003 | 0x400F | 0xF00F)
-        || matches!(cmd_be, 0x401E | 0xC01E | 0xE003 | 0x400F | 0xF00F);
-    if is_anc_cmd && payload.len() >= 2 {
-        match payload[1] {
-            0x05 => {
-                inner.anc_mode = Some("off".to_string());
-                return true;
+    // 3. Authoritative ANC state reports ONLY (0x401E reply to 0xC01E, 0xC01E, 0xE003 unsolicited push).
+    //    NEVER parse 0x400F / 0xF00F ACK frames here because ACK status bytes (e.g. 0x01 = OK) are NOT ANC modes.
+    let is_anc_state_cmd = matches!(cmd_le, 0x401E | 0xC01E | 0xE003)
+        || matches!(cmd_be, 0x401E | 0xC01E | 0xE003);
+    if is_anc_state_cmd && !payload.is_empty() {
+        // Ignore stale in-flight ANC reports right after a user-initiated rfcomm_set_anc click
+        if let Some(lock_until) = inner.anc_lock_until {
+            if Instant::now() < lock_until {
+                return false;
             }
-            0x07 => {
-                inner.anc_mode = Some("transparency".to_string());
-                return true;
-            }
-            0x01 => {
-                inner.anc_mode = Some("anc".to_string());
-                inner.anc_intensity = Some("high".to_string());
-                return true;
-            }
-            0x02 => {
-                inner.anc_mode = Some("anc".to_string());
-                inner.anc_intensity = Some("mid".to_string());
-                return true;
-            }
-            0x03 => {
-                inner.anc_mode = Some("anc".to_string());
-                inner.anc_intensity = Some("low".to_string());
-                return true;
-            }
-            0x04 => {
-                inner.anc_mode = Some("anc".to_string());
-                inner.anc_intensity = Some("adaptive".to_string());
-                return true;
-            }
-            _ => {}
         }
+        let mode_byte = if payload.len() >= 2 {
+            payload[1]
+        } else {
+            payload[0]
+        };
+        let decoded: Option<(&str, Option<&str>)> = match mode_byte {
+            0x05 => Some(("off", None)),
+            0x07 => Some(("transparency", None)),
+            0x01 => Some(("anc", Some("high"))),
+            0x02 => Some(("anc", Some("mid"))),
+            0x03 => Some(("anc", Some("low"))),
+            0x04 => Some(("anc", Some("adaptive"))),
+            _ => None,
+        };
+        if let Some((mode_str, intensity_opt)) = decoded {
+            let mut changed = false;
+            if inner.anc_mode.as_deref() != Some(mode_str) {
+                inner.anc_mode = Some(mode_str.to_string());
+                changed = true;
+            }
+            if let Some(int_str) = intensity_opt {
+                if inner.anc_intensity.as_deref() != Some(int_str) {
+                    inner.anc_intensity = Some(int_str.to_string());
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+    }
+
+    // 4. EQ Preset state report (0x401F reply to 0xC01F)
+    let is_eq_cmd = matches!(cmd_le, 0x401F | 0xC01F) || matches!(cmd_be, 0x401F | 0xC01F);
+    if is_eq_cmd && !payload.is_empty() {
+        let preset_opt = match payload[0] {
+            0x00 => Some("balanced"),
+            0x01 => Some("voice"),
+            0x02 => Some("more_treble"),
+            0x03 => Some("more_bass"),
+            0x05 => Some("custom"),
+            _ => None,
+        };
+        if let Some(p) = preset_opt {
+            if inner.eq_preset.as_deref() != Some(p) {
+                inner.eq_preset = Some(p.to_string());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 5. Ultra Bass Enhance state report (0x4051 reply to 0xC051)
+    let is_bass_cmd = matches!(cmd_le, 0x4051 | 0xC051) || matches!(cmd_be, 0x4051 | 0xC051);
+    if is_bass_cmd && payload.len() >= 2 && (payload[0] == 0x00 || payload[0] == 0x01) && payload[1] <= 10 {
+        let enabled = payload[0] == 0x01;
+        let level = (payload[1] / 2).clamp(1, 5);
+        let mut changed = false;
+        if inner.bass_enhance != Some(enabled) {
+            inner.bass_enhance = Some(enabled);
+            changed = true;
+        }
+        if payload[1] >= 2 && inner.bass_enhance_level != Some(level) {
+            inner.bass_enhance_level = Some(level);
+            changed = true;
+        }
+        return changed;
+    }
+
+    // 6. Spatial Audio state report (0x404F reply to 0xC04F)
+    let is_spatial_cmd = matches!(cmd_le, 0x404F | 0xC04F) || matches!(cmd_be, 0x404F | 0xC04F);
+    if is_spatial_cmd && payload.len() == 1 && (payload[0] == 0x00 || payload[0] == 0x01) {
+        let enabled = payload[0] == 0x01;
+        if inner.spatial_audio != Some(enabled) {
+            inner.spatial_audio = Some(enabled);
+            return true;
+        }
+        return false;
+    }
+
+    // 7. In-Ear Detection state report (0x4004 reply to 0xC004)
+    let is_inear_cmd = matches!(cmd_le, 0x4004 | 0xC004) || matches!(cmd_be, 0x4004 | 0xC004);
+    if is_inear_cmd
+        && payload.len() >= 3
+        && payload[0] == 0x01
+        && payload[1] == 0x01
+        && (payload[2] == 0x00 || payload[2] == 0x01)
+    {
+        let enabled = payload[2] == 0x01;
+        if inner.in_ear_detection != Some(enabled) {
+            inner.in_ear_detection = Some(enabled);
+            return true;
+        }
+        return false;
+    }
+
+    // 8. Low Latency state report (0x4040 reply to 0xC040)
+    let is_latency_cmd = matches!(cmd_le, 0x4040 | 0xC040) || matches!(cmd_be, 0x4040 | 0xC040);
+    if is_latency_cmd
+        && payload.len() >= 2
+        && (payload[0] == 0x01 || payload[0] == 0x02)
+        && payload[1] == 0x00
+    {
+        let enabled = payload[0] == 0x01;
+        if inner.low_latency != Some(enabled) {
+            inner.low_latency = Some(enabled);
+            return true;
+        }
+        return false;
     }
 
     false
@@ -312,6 +460,9 @@ fn drain_nothing_frames(rx_buf: &mut Vec<u8>, inner: &mut RfcommInner) -> bool {
         if parse_nothing_frame(cmd_le, cmd_be, payload, inner) {
             any_changed = true;
         }
+    }
+    if any_changed {
+        inner.bump_rev();
     }
     // Keep buffer bounded if stream ever contains non-Nothing noise
     if rx_buf.len() > 2048 {
@@ -691,6 +842,7 @@ fn request_battery_query_now(manager: &RfcommManager, app: &AppHandle) {
                     if guard.battery.source.is_none() {
                         guard.battery.source = Some("windows_bt".to_string());
                     }
+                    guard.bump_rev();
                     Some(guard.snapshot())
                 } else {
                     None
@@ -744,11 +896,9 @@ fn connect_windows_rfcomm(
         }
         guard.connected = false;
         guard.connecting = true;
-        guard.battery = BatterySnapshot::default();
-        guard.anc_mode = None;
-        guard.anc_intensity = None;
-        guard.firmware = None;
+        guard.reset_telemetry();
         guard.last_error = None;
+        guard.bump_rev();
     }
 
     unsafe {
@@ -830,6 +980,7 @@ fn connect_windows_rfcomm(
                     let mut guard = manager.inner.lock().unwrap();
                     guard.connecting = false;
                     guard.last_error = Some(err_msg.clone());
+                    guard.bump_rev();
                     guard.snapshot()
                 };
                 broadcast_rfcomm_state(&app, &snapshot);
@@ -853,6 +1004,7 @@ fn connect_windows_rfcomm(
                 guard.battery.system_level = Some(pct);
                 guard.battery.source = Some("windows_bt".to_string());
             }
+            guard.bump_rev();
             guard.snapshot()
         };
         broadcast_rfcomm_state(&app, &connected_snapshot);
@@ -892,6 +1044,8 @@ fn connect_windows_rfcomm(
                     guard.connected = false;
                     guard.connecting = false;
                     guard.battery = BatterySnapshot::default();
+                    guard.anc_lock_until = None;
+                    guard.bump_rev();
                     Some(guard.snapshot())
                 } else {
                     None
@@ -926,11 +1080,21 @@ fn connect_windows_rfcomm(
             if !send_cmd(0xC007) {
                 return;
             }
-            thread::sleep(Duration::from_millis(110));
+            thread::sleep(Duration::from_millis(100));
             let _ = send_cmd(0xC01E);
-            thread::sleep(Duration::from_millis(110));
+            thread::sleep(Duration::from_millis(100));
             let _ = send_cmd(0xC042);
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(100));
+            let _ = send_cmd(0xC01F);
+            thread::sleep(Duration::from_millis(100));
+            let _ = send_cmd(0xC004);
+            thread::sleep(Duration::from_millis(100));
+            let _ = send_cmd(0xC040);
+            thread::sleep(Duration::from_millis(100));
+            let _ = send_cmd(0xC051);
+            thread::sleep(Duration::from_millis(100));
+            let _ = send_cmd(0xC04F);
+            thread::sleep(Duration::from_millis(250));
             // Follow-up battery query in case buds were still finalizing RFCOMM session on the first packet
             let _ = send_cmd(0xC007);
 
@@ -961,6 +1125,7 @@ fn connect_windows_rfcomm(
                                 if !guard.battery.has_rfcomm_data() {
                                     guard.battery.source = Some("windows_bt".to_string());
                                 }
+                                guard.bump_rev();
                                 Some(guard.snapshot())
                             } else {
                                 None
@@ -1073,30 +1238,187 @@ fn rfcomm_disconnect(app: AppHandle, state: State<'_, RfcommManager>) {
         guard.address = None;
         guard.name = None;
         guard.channel = None;
-        guard.battery = BatterySnapshot::default();
-        guard.anc_mode = None;
-        guard.anc_intensity = None;
-        guard.firmware = None;
+        guard.reset_telemetry();
+        guard.bump_rev();
         guard.snapshot()
     };
     broadcast_rfcomm_state(&app, &snapshot);
 }
 
 #[tauri::command]
-fn rfcomm_send(state: State<'_, RfcommManager>, bytes: Vec<u8>) -> Result<(), String> {
+fn rfcomm_set_anc(
+    app: AppHandle,
+    state: State<'_, RfcommManager>,
+    mode: String,
+    intensity: String,
+) -> Result<NativeRfcommState, String> {
+    let norm_mode = match mode.as_str() {
+        "anc" => "anc",
+        "transparency" => "transparency",
+        "off" => "off",
+        _ => return Err(format!("Unsupported ANC mode: {}", mode)),
+    };
+    let norm_intensity = match intensity.as_str() {
+        "high" => "high",
+        "mid" => "mid",
+        "low" => "low",
+        "adaptive" => "adaptive",
+        _ => "high",
+    };
+
+    let mode_byte: u8 = match norm_mode {
+        "off" => 0x05,
+        "transparency" => 0x07,
+        "anc" => match norm_intensity {
+            "high" => 0x01,
+            "mid" => 0x02,
+            "low" => 0x03,
+            "adaptive" => 0x04,
+            _ => 0x01,
+        },
+        _ => 0x05,
+    };
+
+    let (sock_opt, frame, sent_rev, snapshot) = {
+        let mut guard = state.inner.lock().unwrap();
+        guard.anc_mode = Some(norm_mode.to_string());
+        guard.anc_intensity = Some(norm_intensity.to_string());
+        guard.anc_lock_until = Some(Instant::now() + Duration::from_millis(650));
+        guard.bump_rev();
+        let rev = guard.state_rev;
+
+        let seq = guard.tx_sequence;
+        guard.tx_sequence = guard.tx_sequence.wrapping_add(1);
+        let frame = build_nothing_packet(0xF00F, &[0x01, mode_byte, 0x00], seq);
+
+        #[cfg(target_os = "windows")]
+        let sock_opt = guard.socket_handle;
+        #[cfg(not(target_os = "windows"))]
+        let sock_opt: Option<usize> = None;
+
+        (sock_opt, frame, rev, guard.snapshot())
+    };
+
+    // Immediately broadcast canonical ANC state to BOTH main & tray-flyout so UIs stay 100% in sync
+    broadcast_rfcomm_state(&app, &snapshot);
+
     #[cfg(target_os = "windows")]
     {
-        let sock = {
-            let guard = state.inner.lock().unwrap();
-            guard
+        let sock = sock_opt.ok_or_else(|| "RFCOMM socket is not connected.".to_string())?;
+        send_windows_rfcomm_raw(sock, &frame)?;
+
+        // Schedule a single non-colliding hardware ANC readback after DSP settle time
+        let manager = state.inner().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            let query_frame = {
+                let mut guard = manager.inner.lock().unwrap();
+                if guard.socket_handle != Some(sock)
+                    || !guard.connected
+                    || guard.state_rev != sent_rev
+                {
+                    return;
+                }
+                let seq = guard.tx_sequence;
+                guard.tx_sequence = guard.tx_sequence.wrapping_add(1);
+                build_nothing_packet(0xC01E, &[], seq)
+            };
+            let _ = send_windows_rfcomm_raw(sock, &query_frame);
+        });
+
+        Ok(snapshot)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sock_opt, frame, sent_rev);
+        Ok(snapshot)
+    }
+}
+
+#[tauri::command]
+fn rfcomm_send(
+    app: AppHandle,
+    state: State<'_, RfcommManager>,
+    mut bytes: Vec<u8>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (sock, updated_snapshot) = {
+            let mut guard = state.inner.lock().unwrap();
+            let sock = guard
                 .socket_handle
-                .ok_or_else(|| "RFCOMM socket is not connected.".to_string())?
+                .ok_or_else(|| "RFCOMM socket is not connected.".to_string())?;
+
+            let mut state_changed = false;
+
+            // Stamp canonical monotonic sequence & fresh CRC16-MODBUS so main & tray-flyout never collide
+            if bytes.len() >= 10 && bytes[0] == 0x55 && bytes[1] == 0x60 {
+                let seq = guard.tx_sequence;
+                guard.tx_sequence = guard.tx_sequence.wrapping_add(1);
+                bytes[7] = seq;
+                let body_len = bytes.len() - 2;
+                let crc = compute_crc16_modbus(&bytes[..body_len]);
+                bytes[body_len] = (crc & 0xFF) as u8;
+                bytes[body_len + 1] = ((crc >> 8) & 0xFF) as u8;
+
+                let cmd_le = (bytes[3] as u16) | ((bytes[4] as u16) << 8);
+                let payload_len = bytes[5] as usize;
+                if bytes.len() >= 8 + payload_len {
+                    let payload = &bytes[8..(8 + payload_len)];
+                    match cmd_le {
+                        0xF01F if !payload.is_empty() => {
+                            let preset = match payload[0] {
+                                0x00 => Some("balanced"),
+                                0x01 => Some("voice"),
+                                0x02 => Some("more_treble"),
+                                0x03 => Some("more_bass"),
+                                0x05 => Some("custom"),
+                                _ => None,
+                            };
+                            if let Some(p) = preset {
+                                guard.eq_preset = Some(p.to_string());
+                                state_changed = true;
+                            }
+                        }
+                        0xF051 if payload.len() >= 2 => {
+                            guard.bass_enhance = Some(payload[0] == 0x01);
+                            guard.bass_enhance_level = Some((payload[1] / 2).clamp(1, 5));
+                            state_changed = true;
+                        }
+                        0xF04F if !payload.is_empty() => {
+                            guard.spatial_audio = Some(payload[0] == 0x01);
+                            state_changed = true;
+                        }
+                        0xF004 if payload.len() >= 3 => {
+                            guard.in_ear_detection = Some(payload[2] == 0x01);
+                            state_changed = true;
+                        }
+                        0xF040 if !payload.is_empty() => {
+                            guard.low_latency = Some(payload[0] == 0x01);
+                            state_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let snap = if state_changed {
+                guard.bump_rev();
+                Some(guard.snapshot())
+            } else {
+                None
+            };
+            (sock, snap)
         };
+
+        if let Some(snap) = updated_snapshot {
+            broadcast_rfcomm_state(&app, &snap);
+        }
         send_windows_rfcomm_raw(sock, &bytes)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (state, bytes);
+        let _ = (app, state, &mut bytes);
         Err("Native RFCOMM send is only available on Windows.".to_string())
     }
 }
@@ -1139,6 +1461,168 @@ fn hide_tray_flyout(app: AppHandle) {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_startup {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE_NAME: &str = "Nothing X";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn is_enabled() -> bool {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let name = to_wide_null(VALUE_NAME);
+        unsafe {
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut value_type: u32 = 0;
+            let mut data_len: u32 = 0;
+            let status = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut data_len,
+            );
+            let _ = RegCloseKey(hkey);
+            status == ERROR_SUCCESS && data_len > 0
+        }
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<bool, String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let name = to_wide_null(VALUE_NAME);
+        unsafe {
+            let mut hkey: isize = 0;
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                &mut hkey,
+            );
+            if open_res != ERROR_SUCCESS {
+                return Err(format!(
+                    "Could not open Windows startup registry key (error {})",
+                    open_res
+                ));
+            }
+
+            let result = if enabled {
+                let exe_path = std::env::current_exe()
+                    .map_err(|e| format!("Could not resolve executable path: {}", e))?;
+                let cmd = format!("\"{}\" --autostart", exe_path.display());
+                let wide_cmd = to_wide_null(&cmd);
+                let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
+                let set_res = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide_cmd.as_ptr() as *const u8,
+                    byte_len,
+                );
+                if set_res == ERROR_SUCCESS {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "Could not write Windows startup entry (error {})",
+                        set_res
+                    ))
+                }
+            } else {
+                let del_res = RegDeleteValueW(hkey, name.as_ptr());
+                if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
+                    Ok(false)
+                } else {
+                    Err(format!(
+                        "Could not remove Windows startup entry (error {})",
+                        del_res
+                    ))
+                }
+            };
+
+            let _ = RegCloseKey(hkey);
+            result
+        }
+    }
+}
+
+#[tauri::command]
+fn get_windows_startup() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_startup::is_enabled()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_windows_startup(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_startup::set_enabled(enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(enabled)
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(state: State<'_, AppBehaviorState>, enabled: bool) {
+    state.close_to_tray.store(enabled, Ordering::Relaxed);
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
@@ -1148,10 +1632,12 @@ fn quit_app(app: AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .manage(RfcommManager::default())
+        .manage(AppBehaviorState::default())
         .invoke_handler(tauri::generate_handler![
             list_windows_bluetooth_devices,
             rfcomm_connect,
             rfcomm_disconnect,
+            rfcomm_set_anc,
             rfcomm_send,
             rfcomm_refresh_battery,
             rfcomm_poll_state,
@@ -1159,9 +1645,19 @@ pub fn run() {
             hide_main_window,
             toggle_tray_flyout,
             hide_tray_flyout,
+            get_windows_startup,
+            set_windows_startup,
+            set_close_to_tray,
             quit_app
         ])
         .setup(|app| {
+            // If launched automatically at Windows sign-in (--autostart), start silently in the system tray
+            if std::env::args().any(|arg| arg == "--autostart") {
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.hide();
+                }
+            }
+
             let quick_item =
                 MenuItem::with_id(app, "quick", "Quick Controls", true, None::<&str>)?;
             let open_item =
@@ -1202,8 +1698,17 @@ pub fn run() {
             let label = window.label();
             match event {
                 WindowEvent::CloseRequested { api, .. } if label == "main" => {
-                    let _ = window.hide();
-                    api.prevent_close();
+                    let keep_in_tray = window
+                        .app_handle()
+                        .state::<AppBehaviorState>()
+                        .close_to_tray
+                        .load(Ordering::Relaxed);
+                    if keep_in_tray {
+                        let _ = window.hide();
+                        api.prevent_close();
+                    } else {
+                        window.app_handle().exit(0);
+                    }
                 }
                 WindowEvent::Focused(false) if label == "tray-flyout" => {
                     let _ = window.hide();

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Volume2, VolumeX, Waves, Wind } from 'lucide-react';
+import { Volume2, VolumeX, Waves } from 'lucide-react';
 import type {
   AncIntensity,
   AncMode,
@@ -15,7 +15,6 @@ interface NoiseControlPanelProps {
   graphicsMode: GraphicsMode;
   onSetAncMode: (mode: AncMode) => void;
   onSetAncIntensity: (intensity: AncIntensity) => void;
-  onToggleWindReduction: (val: boolean) => void;
   onTogglePersonalizedAnc: (val: boolean) => void;
 }
 
@@ -25,7 +24,6 @@ export const NoiseControlPanel: React.FC<NoiseControlPanelProps> = ({
   graphicsMode,
   onSetAncMode,
   onSetAncIntensity,
-  onToggleWindReduction,
   onTogglePersonalizedAnc,
 }) => {
   const surfaceClass = graphicsMode === 'acrylic' ? 'nx-surface' : 'nx-surface-lite';
@@ -120,17 +118,19 @@ export const NoiseControlPanel: React.FC<NoiseControlPanelProps> = ({
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-white">ANC Intensity</h2>
           <span className="text-xs text-zinc-400">
-            {state.ancMode === 'anc' ? 'Active' : 'Enable Noise Cancellation to adjust'}
+            {state.ancMode === 'anc'
+              ? `Active · ${state.ancIntensity.charAt(0).toUpperCase()}${state.ancIntensity.slice(1)}`
+              : 'Select a level to turn ANC on'}
           </span>
         </div>
 
         <div
-          className={`grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 ${
-            state.ancMode !== 'anc' ? 'opacity-45 pointer-events-none' : ''
+          className={`grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 transition-opacity ${
+            state.ancMode !== 'anc' ? 'opacity-70' : ''
           }`}
         >
           {intensityOptions.map((opt) => {
-            const selected = state.ancIntensity === opt.id;
+            const selected = state.ancMode === 'anc' && state.ancIntensity === opt.id;
             return (
               <button
                 key={opt.id}
@@ -156,28 +156,9 @@ export const NoiseControlPanel: React.FC<NoiseControlPanelProps> = ({
       <section className="space-y-4">
         <h2 className="text-base font-semibold text-white">Acoustic Refinements</h2>
         <div className={`divide-y divide-white/[0.07] rounded-xl px-5 ${surfaceClass}`}>
-          {device.capabilities.supportsWindReduction && (
-            <div className="flex items-center justify-between gap-4 py-4">
-              <div className="flex items-start gap-3">
-                <Wind className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
-                <div>
-                  <div className="text-sm font-medium text-zinc-100">Wind Noise Reduction</div>
-                  <div className="text-xs text-zinc-400">
-                    Suppresses airflow turbulence across feed-forward microphones.
-                  </div>
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={state.windReduction}
-                onChange={onToggleWindReduction}
-                label="Toggle Wind Noise Reduction"
-              />
-            </div>
-          )}
-
           <div className="flex items-center justify-between gap-4 py-4">
             <div>
-              <div className="text-sm font-medium text-zinc-100">Personalized ANC Seal</div>
+              <div className="text-sm font-medium text-zinc-100">Personalized ANC</div>
               <div className="text-xs text-zinc-400">
                 Adapts internal ear-canal acoustic profile based on current fit.
               </div>

@@ -1,15 +1,7 @@
 import React from 'react';
-import {
-  Bluetooth,
-  Download,
-  Laptop,
-  Radio,
-  RefreshCw,
-  Smartphone,
-  Square,
-  Volume2,
-} from 'lucide-react';
+import { Bluetooth, Download, Radio, RefreshCw, Square, Volume2 } from 'lucide-react';
 import { isWebSerialSupported } from '../services/nothingProtocol';
+import { isRunningInWindowsDesktop } from '../services/windowsBluetooth';
 import type {
   AccentTone,
   AppPreferences,
@@ -28,8 +20,6 @@ interface DeviceSystemPanelProps {
   ringingSide: 'left' | 'right' | 'both' | null;
   onToggleInEar: (val: boolean) => void;
   onToggleLowLatency: (val: boolean) => void;
-  onToggleDualConnection: (val: boolean) => void;
-  onActivateHost: (hostId: string) => void;
   onRingBuds: (side: 'left' | 'right' | 'both' | null) => void;
   onUpdatePreferences: (patch: Partial<AppPreferences>) => void;
   onConnectBluetooth: () => void;
@@ -46,8 +36,6 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
   ringingSide,
   onToggleInEar,
   onToggleLowLatency,
-  onToggleDualConnection,
-  onActivateHost,
   onRingBuds,
   onUpdatePreferences,
   onConnectBluetooth,
@@ -58,6 +46,7 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
   const surfaceClass =
     preferences.graphicsMode === 'acrylic' ? 'nx-surface' : 'nx-surface-lite';
   const serialSupported = isWebSerialSupported();
+  const isNativeDesktop = isRunningInWindowsDesktop();
   const hardwareControlsActive =
     (connection.mode === 'rfcomm' || connection.mode === 'demo') && device !== null && state !== null;
 
@@ -205,64 +194,6 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
                 label="Toggle Low Latency Mode"
               />
             </div>
-
-            {device.capabilities.supportsDualConnection && (
-              <div className="space-y-4 py-4">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-zinc-100">Dual Connection</div>
-                    <div className="text-xs text-zinc-400">
-                      Stay connected to Windows and your phone simultaneously.
-                    </div>
-                  </div>
-                  <ToggleSwitch
-                    checked={state.dualConnection}
-                    onChange={onToggleDualConnection}
-                    label="Toggle Dual Connection"
-                  />
-                </div>
-
-                {state.dualConnection && (
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {state.pairedHosts.map((host) => (
-                      <button
-                        key={host.id}
-                        type="button"
-                        onClick={() => onActivateHost(host.id)}
-                        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors cursor-pointer ${
-                          host.active
-                            ? 'border-white/25 bg-white/[0.09]'
-                            : 'border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          {host.platform === 'Windows' ? (
-                            <Laptop className="h-4 w-4 shrink-0 text-zinc-300" />
-                          ) : (
-                            <Smartphone className="h-4 w-4 shrink-0 text-zinc-300" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-white truncate">
-                              {host.name}
-                            </div>
-                            <div className="text-xs text-zinc-400">
-                              {host.platform} · {host.active ? 'Active audio' : 'Standby'}
-                            </div>
-                          </div>
-                        </div>
-                        <span
-                          className={`text-xs font-medium whitespace-nowrap shrink-0 ${
-                            host.active ? 'text-[#D71921]' : 'text-zinc-500'
-                          }`}
-                        >
-                          {host.active ? 'Active' : 'Switch'}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
           </section>
 
           <div className="border-t border-white/[0.07]" />
@@ -276,7 +207,7 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
                 : 'No active RFCOMM device linked'}
             </div>
             <p className="text-xs text-zinc-400">
-              Hardware toggles (Find My Buds, In-Ear Detection, Low Latency, Dual Connection) unlock
+              Hardware controls (Find My Buds, In-Ear Detection, Low Latency Mode) unlock
               automatically once Bluetooth RFCOMM is connected.
             </p>
           </div>
@@ -420,8 +351,8 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
         </div>
       </section>
 
-      {/* Real Windows Bluetooth RFCOMM + Native Tray Script Export */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {/* Real Windows Bluetooth RFCOMM (+ Browser-only Tray Script Export) */}
+      <section className={`grid grid-cols-1 gap-4 ${isNativeDesktop ? '' : 'lg:grid-cols-2'}`}>
         <div className={`rounded-xl p-5 flex flex-col justify-between gap-4 ${surfaceClass}`}>
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -469,32 +400,34 @@ export const DeviceSystemPanel: React.FC<DeviceSystemPanelProps> = ({
           </div>
         </div>
 
-        <div className={`rounded-xl p-5 flex flex-col justify-between gap-4 ${surfaceClass}`}>
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <Download className="h-4 w-4 text-zinc-300" />
-              <span>Windows Tray Launcher Script</span>
+        {!isNativeDesktop && (
+          <div className={`rounded-xl p-5 flex flex-col justify-between gap-4 ${surfaceClass}`}>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Download className="h-4 w-4 text-zinc-300" />
+                <span>Windows Tray Launcher Script</span>
+              </div>
+              <p className="text-xs leading-relaxed text-zinc-400">
+                Download a zero-dependency PowerShell tray host that opens Nothing X in a sleek
+                frameless Edge/Chrome window directly from your Windows system tray.
+              </p>
             </div>
-            <p className="text-xs leading-relaxed text-zinc-400">
-              Download a zero-dependency PowerShell tray host that opens Nothing X in a sleek
-              frameless Edge/Chrome window directly from your Windows system tray.
-            </p>
-          </div>
 
-          <div className="flex items-center justify-between gap-3 pt-1">
-            <span className="font-mono-tabular text-xs text-zinc-400">
-              NothingX-Windows-Tray.ps1
-            </span>
-            <button
-              type="button"
-              onClick={handleDownloadWindowsTrayScript}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.07] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/[0.13] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Download Script</span>
-            </button>
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <span className="font-mono-tabular text-xs text-zinc-400">
+                NothingX-Windows-Tray.ps1
+              </span>
+              <button
+                type="button"
+                onClick={handleDownloadWindowsTrayScript}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.07] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/[0.13] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download Script</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </section>
     </div>
   );

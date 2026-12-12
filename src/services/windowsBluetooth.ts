@@ -1,5 +1,5 @@
 import { matchNothingDevice } from '../data/devices';
-import type { NothingDeviceSpec } from '../types/nothing';
+import type { AncIntensity, AncMode, NothingDeviceSpec } from '../types/nothing';
 
 export interface DetectedBluetoothDevice {
   name: string;
@@ -30,6 +30,7 @@ export interface NativeBatterySnapshot {
 }
 
 export interface NativeRfcommSnapshot {
+  state_rev: number;
   connected: boolean;
   connecting: boolean;
   address?: string | null;
@@ -38,6 +39,12 @@ export interface NativeRfcommSnapshot {
   battery: NativeBatterySnapshot;
   anc_mode?: string | null;
   anc_intensity?: string | null;
+  eq_preset?: string | null;
+  bass_enhance?: boolean | null;
+  bass_enhance_level?: number | null;
+  spatial_audio?: boolean | null;
+  in_ear_detection?: boolean | null;
+  low_latency?: boolean | null;
   firmware?: string | null;
   last_error?: string | null;
   rx_packet_count: number;
@@ -91,6 +98,33 @@ export async function hideNativeTrayFlyout(): Promise<void> {
   if (invoke) await invoke('hide_tray_flyout');
 }
 
+export async function getNativeWindowsStartup(): Promise<boolean | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<boolean>('get_windows_startup');
+  } catch {
+    return null;
+  }
+}
+
+export async function setNativeWindowsStartup(enabled: boolean): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return enabled;
+  return invoke<boolean>('set_windows_startup', { enabled });
+}
+
+export async function setNativeCloseToTray(enabled: boolean): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      await invoke('set_close_to_tray', { enabled });
+    } catch {
+      // ignore if unavailable
+    }
+  }
+}
+
 export async function quitNativeApp(): Promise<void> {
   const invoke = getTauriInvoke();
   if (invoke) await invoke('quit_app');
@@ -107,6 +141,15 @@ export async function nativeRfcommConnect(address: string, name: string): Promis
 export async function nativeRfcommDisconnect(): Promise<void> {
   const invoke = getTauriInvoke();
   if (invoke) await invoke('rfcomm_disconnect');
+}
+
+export async function nativeRfcommSetAnc(
+  mode: AncMode,
+  intensity: AncIntensity
+): Promise<NativeRfcommSnapshot | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<NativeRfcommSnapshot>('rfcomm_set_anc', { mode, intensity });
 }
 
 export async function nativeRfcommSend(bytes: Uint8Array): Promise<void> {
