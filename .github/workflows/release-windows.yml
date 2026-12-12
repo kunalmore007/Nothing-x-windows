@@ -21,21 +21,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
-
-      - name: Install frontend dependencies
-        run: npm install
+      - name: Install frontend dependencies & Tauri CLI
+        run: |
+          npm install
+          npm install --no-save @tauri-apps/cli@2
 
       - name: Generate Windows app & tray icons
-        run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+        run: npx tauri icon src-tauri/icons/icon.png
 
       - name: Build lightweight Windows installer & publish release
         uses: tauri-apps/tauri-action@v0

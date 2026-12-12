@@ -1,6 +1,35 @@
 <!doctype html>
 <html lang="en" class="dark">
   <head>
+    <script>
+      (function () {
+        function isExtNoise(val) {
+          var s = String(val || '');
+          return s.indexOf('chrome-extension://') !== -1 || s.indexOf('MetaMask') !== -1;
+        }
+        window.addEventListener(
+          'unhandledrejection',
+          function (e) {
+            var r = e.reason;
+            if (isExtNoise(r && r.stack) || isExtNoise(r && r.message) || isExtNoise(r)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'error',
+          function (e) {
+            if (isExtNoise(e.filename) || isExtNoise(e.message)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Nothing X for Windows</title>
