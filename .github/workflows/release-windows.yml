@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      NPM_CONFIG_LEGACY_PEER_DEPS: true
 
     steps:
       - name: Checkout repository
@@ -27,8 +29,8 @@ jobs:
 
       - name: Install frontend dependencies & Tauri CLI
         run: |
-          npm install
-          npm install --no-save @tauri-apps/cli@2
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps @tauri-apps/cli@2
 
       - name: Generate Windows app & tray icons
         run: npx tauri icon src-tauri/icons/icon.png
